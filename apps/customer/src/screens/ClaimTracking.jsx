@@ -350,7 +350,7 @@ function Payout({ claim, repair }) {
       )}
       <dl className="ledger">
         {rows.map(([label, v]) => (
-          <div key={label}><dt>{label}</dt><dd>{v < 0 ? `− ${inr(-v)}` : inr(v)}</dd></div>
+          <div key={label}><dt>{label}</dt><dd>{v < 0 ? `− ${inr(-v)}` : inr(Math.abs(v))}</dd></div>
         ))}
         {b?.capped_by_idv && <div><dt>Limited to your insured value</dt><dd>{inr(b.idv_inr)}</dd></div>}
         <div className="total"><dt>Calculated payout</dt><dd>{inr(claim.estimated_payable_inr)}</dd></div>

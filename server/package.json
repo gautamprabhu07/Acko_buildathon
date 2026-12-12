@@ -9,7 +9,7 @@
     "start": "node --env-file=../.env src/index.js",
     "migrate": "node --env-file=../.env src/migrate.js",
     "reset": "node --env-file=../.env src/reset-cli.js",
-    "test": "node --env-file=../.env --test"
+    "test": "node --env-file=../.env --test --test-concurrency=1"
   },
   "dependencies": {
     "cors": "^2.8.5",

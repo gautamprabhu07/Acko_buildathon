@@ -151,20 +151,26 @@ test("R2: every exclusion variant", async () => {
 test("EARLY_CLAIM boundary: 14 days → manual review, 15 days → fast track", async () => {
   await reset();
   // MP-1007 starts 2026-11-30, zero-dep, NCB 0 → R6 can't fire
-  const base2 = { policy_no: "MP-1007", claim_type: "accident", garage_id: "G-07", reported_at: null };
   const early = await post("/api/claims", claim({
-    ...base2,
+    policy_no: "MP-1007",
     claim_id: "TC-EA1",
+    claim_type: "accident",
     incident_date: "2026-12-14", // 14 days after start
+    reported_at: "2026-12-14T10:00:00",
+    garage_id: "G-07",
     estimate: [{ item: "lamp", part_type: "plastic", amount_inr: 3000 }],
   }));
   assert.equal(early.body.status, "MANUAL_REVIEW");
   assert.ok(early.body.flags.includes("EARLY_CLAIM"));
 
+  // 18 days after start (≥ 15) and 4 days after TC-EA1 (outside the duplicate window)
   const notEarly = await post("/api/claims", claim({
-    ...base2,
+    policy_no: "MP-1007",
     claim_id: "TC-EA2",
-    incident_date: "2026-12-15", // 15 days after start
+    claim_type: "accident",
+    incident_date: "2026-12-18",
+    reported_at: "2026-12-18T10:00:00",
+    garage_id: "G-07",
     estimate: [{ item: "lamp", part_type: "plastic", amount_inr: 3000 }],
   }));
   assert.equal(notEarly.body.status, "FAST_TRACK_APPROVED");
@@ -240,82 +246,89 @@ test("ZERO_DEP_EXHAUSTED: MP-1008 has 2 approved claims this year → normal dep
   assert.equal(stored.approved_amount_inr, 9000, "fast-track approval records the amount");
 });
 
-test("zero-dep still applies with 1 approved claim (MP-1004, CL-0106 settled)", async () => {
+test("zero-dep still applies after 1 approved claim (MP-1010, CL-0111 is only docs-pending)", async () => {
   await reset();
-  const r = await post("/api/claims", claim({
-    claim_id: "TC-ZD2",
-    policy_no: "MP-1004",
-    claim_type: "accident",
-    incident_date: "2026-12-10",
-    reported_at: "2026-12-10T09:00:00",
-    garage_id: "G-05",
-    estimate: [{ item: "bumper", part_type: "plastic", amount_inr: 10000 }],
-  }));
-  assert.equal(r.body.estimated_payable_inr, 9000); // no depreciation, minus deductible
-  assert.deepEqual(r.body.flags, []);
+  const zdClaim = (id, date) =>
+    post("/api/claims", claim({
+      claim_id: id,
+      policy_no: "MP-1010", // zero-dep, no approved claims this year
+      claim_type: "accident",
+      incident_date: date,
+      reported_at: `${date}T09:00:00`,
+      garage_id: "G-01",
+      estimate: [
+        { item: "bumper", part_type: "plastic", amount_inr: 10000 },
+        { item: "labour", part_type: "labour", amount_inr: 2000 },
+      ],
+    }));
+
+  const first = await zdClaim("TC-ZD2", "2026-12-10");
+  assert.equal(first.body.estimated_payable_inr, 11000); // no depreciation, minus deductible
+  assert.equal(first.body.status, "FAST_TRACK_APPROVED"); // now 1 approved claim this year
+  assert.deepEqual(first.body.flags, []);
+
+  // Second claim while 1 approved claim exists: still under the 2-claim limit (M-5)
+  const second = await zdClaim("TC-ZD3", "2026-12-20");
+  assert.equal(second.body.estimated_payable_inr, 11000);
+  assert.ok(!second.body.flags.includes("ZERO_DEP_EXHAUSTED"));
 });
 
 test("R7 boundary: exactly ₹25,000 fast-tracks; ₹25,001 doesn't. Non-network never fast-tracks", async () => {
   await reset();
-  // MP-1012: no zero-dep, NCB 0; car 14 months → metal 10%; glass has 0% depreciation
-  const base2 = {
-    policy_no: "MP-1012",
-    claim_type: "glass",
-    incident_date: "2026-12-10",
-    garage_id: "G-11",
-    documents_submitted: ["RC", "PHOTOS", "REPAIR_ESTIMATE"],
-  };
-  const exact = await post("/api/claims", claim({
-    ...base2,
-    claim_id: "TC-R7A",
-    estimate: [
-      { item: "windshield", part_type: "glass", amount_inr: 24000 },
-      { item: "labour", part_type: "labour", amount_inr: 2000 },
-    ],
-  }));
+  // MP-1012: no zero-dep, NCB 0 → R6 can't fire. Glass has 0% depreciation, so the
+  // gross amount minus ₹1,000 is the payout. Each claim gets its own incident date
+  // so they don't look like duplicates of each other.
+  const glassClaim = (id, date, garageId, glass) =>
+    post("/api/claims", claim({
+      claim_id: id,
+      policy_no: "MP-1012",
+      claim_type: "glass",
+      incident_date: date,
+      reported_at: `${date}T09:00:00`,
+      garage_id: garageId,
+      documents_submitted: ["RC", "PHOTOS", "REPAIR_ESTIMATE"],
+      estimate: [{ item: "windshield", part_type: "glass", amount_inr: glass }],
+    }));
+
+  const exact = await glassClaim("TC-R7A", "2026-12-10", "G-11", 26000); // 26000 − 1000 = 25000
   assert.equal(exact.body.estimated_payable_inr, 25000);
   assert.equal(exact.body.status, "FAST_TRACK_APPROVED");
   assert.deepEqual(exact.body.notifications, ["ACK", "APPROVED"]);
 
-  const over = await post("/api/claims", claim({
-    ...base2,
-    claim_id: "TC-R7B",
-    estimate: [{ item: "windshield", part_type: "glass", amount_inr: 24001 }],
-  }));
+  const over = await glassClaim("TC-R7B", "2026-11-15", "G-11", 26001); // 25001
   assert.equal(over.body.estimated_payable_inr, 25001);
   assert.equal(over.body.status, "MANUAL_REVIEW"); // R8
   assert.deepEqual(over.body.notifications, ["ACK"]);
 
-  const offNetwork = await post("/api/claims", claim({
-    ...base2,
-    claim_id: "TC-R7C",
-    garage_id: "G-02", // only non-network garage
-    estimate: [{ item: "windshield", part_type: "glass", amount_inr: 24000 }],
-  }));
+  const offNetwork = await glassClaim("TC-R7C", "2026-10-20", "G-02", 26000);
   assert.equal(offNetwork.body.status, "MANUAL_REVIEW");
 });
 
 test("R6 boundary: payout == NCB at stake → no advisory; payout < NCB → advisory", async () => {
   await reset();
-  // MP-1009: NCB 50% × 7500 = 3750; car 100 months → metal 40%
-  const base2 = {
+  // MP-1009: NCB 50% × 7500 = 3750. Glass 0% depreciation, network garage G-09.
+  // TC-R6B gets its own incident date so it isn't a duplicate of TC-R6A.
+  const equal = await post("/api/claims", claim({
     policy_no: "MP-1009",
+    claim_id: "TC-R6A",
     claim_type: "glass",
     incident_date: "2026-12-10",
+    reported_at: "2026-12-10T09:00:00",
     garage_id: "G-09",
     documents_submitted: ["RC", "PHOTOS", "REPAIR_ESTIMATE"],
-  };
-  const equal = await post("/api/claims", claim({
-    ...base2,
-    claim_id: "TC-R6A",
     estimate: [{ item: "windshield", part_type: "glass", amount_inr: 4750 }], // 3750 = NCB
   }));
   assert.equal(equal.body.status, "FAST_TRACK_APPROVED");
   assert.deepEqual(equal.body.flags, []);
 
   const below = await post("/api/claims", claim({
-    ...base2,
+    policy_no: "MP-1009",
     claim_id: "TC-R6B",
+    claim_type: "glass",
+    incident_date: "2026-11-25",
+    reported_at: "2026-11-25T09:00:00",
+    garage_id: "G-09",
+    documents_submitted: ["RC", "PHOTOS", "REPAIR_ESTIMATE"],
     estimate: [{ item: "windshield", part_type: "glass", amount_inr: 4749 }], // 3749 < 3750
   }));
   assert.equal(below.body.status, "CUSTOMER_CONFIRMATION_PENDING");
@@ -361,7 +374,7 @@ test("concurrent claims can't share the zero-dep benefit (3 filed in parallel)",
     post("/api/claims", make("TC-CC2", "2026-09-20")),
     post("/api/claims", make("TC-CC3", "2026-10-10")),
   ]);
-  const payouts = sorted(results.map((r) => r.body.estimated_payable_inr));
+  const payouts = results.map((r) => r.body.estimated_payable_inr).sort((a, b) => a - b);
   // zero-dep: 12000 − 1000 = 11000 (first two); exhausted: 5000 + 2000 − 1000 = 6000
   assert.deepEqual(payouts, [6000, 11000, 11000]);
   const exhausted = results.find((r) => r.body.flags.includes("ZERO_DEP_EXHAUSTED"));

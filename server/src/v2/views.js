@@ -51,6 +51,8 @@ export function summary(claim) {
     payout_state: claim.estimated_payable_inr === null ? "PENDING_ASSESSMENT" : "CALCULATED",
     estimated_payable_inr: claim.estimated_payable_inr, approved_amount_inr: claim.approved_amount_inr,
     version: claim.version, updated_at: claim.status_updated_at,
+    reported_at: claim.reported_at, missing_documents: closed ? [] : claim.missing_documents ?? [],
+    reminders_sent: claim.reminders_sent, last_reminder_at: claim.last_reminder_at,
     action_required: !closed && ["DOCS_PENDING", "CUSTOMER_CONFIRMATION_PENDING"].includes(claim.status),
   };
 }
@@ -65,6 +67,7 @@ export async function claimView(claimId, role) {
   const missing = TERMINAL.includes(claim.status) ? [] : required.filter((d) => !documents.includes(d));
   const view = {
     ...summary(claim),
+    document_request_status: requests.find((r) => r.status !== "ACCEPTED")?.status ?? null,
     description: claim.description,
     declarations: claim.declarations,
     garage: claim.garage_id ? { garage_id: claim.garage_id, name: claim.garage_name, city: claim.garage_city, network: claim.garage_network } : null,

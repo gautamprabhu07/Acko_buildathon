@@ -1,7 +1,7 @@
 import { Router } from "express";
 import multer from "multer";
 import { query } from "../db.js";
-import { CLAIM_TYPES, STATUSES, PART_TYPES, DOC_LABELS } from "../lib/constants.js";
+import { CLAIM_TYPES, STATUSES, PART_TYPES, DOC_LABELS, FLAG_MEANINGS } from "../lib/constants.js";
 import { listClaims, listGarages, getClaim } from "../repo/claims.js";
 import { ApiError, bad, notFound } from "./errors.js";
 import { login, logout, requireRole, assertOwnsClaim } from "./auth.js";
@@ -51,6 +51,7 @@ v2Router.get("/meta", (req, res) =>
     assessment_states: ASSESSMENT_STATES,
     part_types: PART_TYPES,
     document_labels: DOC_LABELS,
+    flag_meanings: FLAG_MEANINGS,
     required_documents: Object.fromEntries(CLAIM_TYPES.map((t) => [t, service.customerDocuments(t)])),
     garage_required: Object.fromEntries(CLAIM_TYPES.map((t) => [t, service.needsGarage(t)])),
     upload: { max_bytes: MAX_BYTES, max_files_per_claim: MAX_FILES, mime_types: MIME_TYPES },
@@ -117,11 +118,13 @@ v2Router.get("/notifications", customer, async (req, res) => {
 // ---------------------------------------------------------------- officer
 v2Router.get("/ops/claims", officer, async (req, res) => {
   const rows = await listClaims({ status: req.query.status });
+  const { rows: pending } = await query("select claim_id, status from document_requests where status <> 'ACCEPTED'");
+  const requestStatus = new Map(pending.map((p) => [p.claim_id, p.status]));
   res.json({
     claims: rows
       .filter((c) => !req.query.assessment_state || c.assessment_state === req.query.assessment_state)
       .map((c) => ({
-        ...summary(c), policy_no: c.policy_no, holder_first_name: c.holder_first_name, vehicle_reg_no: c.vehicle_reg_no,
+        ...summary(c), document_request_status: requestStatus.get(c.claim_id) ?? null, policy_no: c.policy_no, holder_first_name: c.holder_first_name, vehicle_reg_no: c.vehicle_reg_no,
         flags: c.flags, intake_version: c.intake_version,
         garage: c.garage_id ? { garage_id: c.garage_id, name: c.garage_name, network: c.garage_network } : null,
       })),

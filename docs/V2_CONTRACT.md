@@ -65,7 +65,9 @@ V2 is an orchestration extension. The insurance rules (M-2..M-9, B1-B5, R1-R8) a
 
 ```
 Summary = { claim_id, claim_type, incident_date, status, assessment_state, payout_state,
-            estimated_payable_inr|null, approved_amount_inr|null, version, updated_at, action_required }
+            estimated_payable_inr|null, approved_amount_inr|null, version, updated_at, action_required,
+            reported_at, missing_documents, reminders_sent, last_reminder_at }
+// officer rows and detail also have document_request_status: "OPEN"|"SUBMITTED"|null; /meta has flag_meanings
 CustomerClaim = Summary + { description, declarations, garage|null, documents:{required,submitted,missing},
   files:[File], document_requests:[DocRequest], breakdown|null, next_steps:[string],
   timeline:[{occurred_at,actor,action,note}] }

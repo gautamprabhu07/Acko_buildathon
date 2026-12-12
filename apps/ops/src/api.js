@@ -46,4 +46,9 @@ export const api = {
     request(`/api/ops/claims/${encodeURIComponent(claimId)}/notes`, json("POST", { note })),
   notifications: (claimId) =>
     request(`/api/ops/notifications?claim_id=${encodeURIComponent(claimId)}`),
+  // Level 3B review copilot. messages = [{role, content}] conversation so far.
+  // Response: {message, recommendation, tool_calls} — recommendation is null
+  // when the agent didn't commit to one.
+  aiReview: (claimId, messages) =>
+    request(`/api/ai/review`, json("POST", { claim_id: claimId, messages })),
 };

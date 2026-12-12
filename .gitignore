@@ -20,3 +20,6 @@ test-output.txt
 # OS cruft
 Thumbs.db
 .DS_Store
+
+# Uploaded evidence
+server/uploads/

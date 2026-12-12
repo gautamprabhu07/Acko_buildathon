@@ -6,7 +6,8 @@
   "workspaces": [
     "server",
     "apps/customer",
-    "apps/ops"
+    "apps/ops",
+    "apps/garage"
   ],
   "scripts": {
     "db:check": "npm run -w @claimdesk/server check",
@@ -15,6 +16,8 @@
     "dev:api": "npm run -w @claimdesk/server dev",
     "dev:customer": "npm run -w @claimdesk/customer dev",
     "dev:ops": "npm run -w @claimdesk/ops dev",
-    "test": "npm run -w @claimdesk/server test"
+    "test": "npm run -w @claimdesk/server test",
+    "dev:garage": "npm run -w @claimdesk/garage dev",
+    "demo:codes": "npm run -w @claimdesk/server demo:codes"
   }
 }

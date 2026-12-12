@@ -117,14 +117,17 @@ function lastEntry(history = [], action) {
 }
 
 /**
- * Why a closed claim was declined: the latest customer-visible note wins, else
- * the declarations that exclude cover. Null when neither exists - never invent
- * a reason for a historical claim.
+ * Why a closed claim was declined: a rejection note from ops wins, else the
+ * declarations that exclude cover. Null when neither exists - never invent a
+ * reason for a historical claim.
  */
 function rejectionReason(claim, history) {
   for (let i = history.length - 1; i >= 0; i -= 1) {
-    const note = history[i].note;
-    if (note && !INTERNAL_NOTE.test(note)) return { text: note, fromNote: true };
+    const entry = history[i];
+    if (!entry.note || INTERNAL_NOTE.test(entry.note)) continue;
+    const rejectedHere = entry.action === "STATUS_CHANGED" && entry.to_status === "REJECTED";
+    if (rejectedHere || entry.action === "NOTE_ADDED")
+      return { text: entry.note, fromNote: true };
   }
   const reasons = exclusionReasons(claim.declarations ?? {});
   return reasons.length ? { text: reasons.join(" and "), fromNote: false } : null;

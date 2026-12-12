@@ -961,9 +961,17 @@ function NextAction({ claim, copy, missing, onOpenDocs, decisionEntry }) {
         : "The approved repair is cashless."
     }`;
   } else if (status === "REJECTED") {
-    title = "If something has changed, tell us.";
-    body =
-      "Reply to our last message and a claims executive can explain the decision or look at your claim again.";
+    const reason = (claim.next_steps?.[0] ?? "")
+      .replace(/^This claim was rejected(?: because)?\.?\s*/i, "")
+      .replace(/^No payout is made on a rejected claim\.?$/i, "")
+      .trim();
+    title = "This claim was rejected.";
+    body = [
+      reason ? `The reason recorded is: ${reason}` : null,
+      "If something has changed, get in touch with a claims executive and they can look at it again.",
+    ]
+      .filter(Boolean)
+      .join(" ");
   } else if (status === "AUTO_CLOSED") {
     title = "This claim is closed.";
     body =

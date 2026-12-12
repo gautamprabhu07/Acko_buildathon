@@ -68,6 +68,29 @@ export default function Home() {
           <ClaimJourney />
         </section>
 
+        <section className="ai-entry" aria-labelledby="ai-entry-heading">
+          <div className="ai-entry-orb" aria-hidden="true">
+            <ShieldCheck size={26} />
+          </div>
+          <div className="ai-entry-copy">
+            <p className="eyebrow">New · Filing assistant</p>
+            <h2 id="ai-entry-heading">Just tell us what happened.</h2>
+            <p>
+              Describe the incident in a sentence or two. Our AI assistant fills
+              in the claim, checks your policy and shows you the draft as it goes.
+              You still review and send it yourself.
+            </p>
+          </div>
+          <div className="ai-entry-actions">
+            <Link to="/file/ai" className="btn ai-entry-btn">
+              File with AI <ArrowRight />
+            </Link>
+            <Link to="/file" className="text-link text-link-quiet">
+              Use the guided form instead
+            </Link>
+          </div>
+        </section>
+
         <Pillars />
 
         <div className="doorways">

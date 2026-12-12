@@ -1,10 +1,12 @@
 const BASE = "/api";
 
 export class ApiError extends Error {
-  constructor(message, status) {
+  constructor(message, status, data) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.kind = data?.error_kind ?? null;
+    this.toolCalls = data?.tool_calls ?? null;
   }
 }
 
@@ -33,7 +35,8 @@ async function request(path, { method = "GET", body } = {}) {
   if (!response.ok) {
     throw new ApiError(
       data?.error || "Something went wrong. Please try again in a moment.",
-      response.status
+      response.status,
+      data
     );
   }
   return data ?? {};
@@ -60,5 +63,13 @@ export const api = {
     request(`/claims/${enc(claimId)}/ncb-decision`, {
       method: "POST",
       body: { confirm },
+    }),
+  // Level 3A filing assistant. The server owns the conversation extraction; the
+  // draft is the same structured object the manual form submits.
+  aiStatus: () => request("/ai/status"),
+  aiFiling: (messages, draft) =>
+    request("/ai/filing", {
+      method: "POST",
+      body: { messages, draft },
     }),
 };

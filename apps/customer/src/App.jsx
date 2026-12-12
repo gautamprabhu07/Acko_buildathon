@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useEffect, useState } from "react";
 import Home from "./screens/Home.jsx";
 import FileClaim from "./screens/FileClaim.jsx";
+import AiFiling from "./screens/AiFiling.jsx";
 import ClaimTracking from "./screens/ClaimTracking.jsx";
 import { Link, useLocation } from "./lib/router.jsx";
 import { api } from "./lib/api.js";
@@ -22,6 +23,13 @@ function SiteHeader({ pathname }) {
           <span className="brand-sub">SureDrive</span>
         </Link>
         <nav className="site-nav" aria-label="Main">
+          <Link
+            to="/file/ai"
+            className="nav-link nav-link-ai"
+            aria-current={pathname === "/file/ai" ? "page" : undefined}
+          >
+            <span className="nav-ai-spark" aria-hidden="true">✦</span> File with AI
+          </Link>
           <Link
             to="/file"
             className="nav-link"
@@ -82,10 +90,14 @@ export default function App() {
       <main id="main">
         {pathname === "/" && <Home />}
         {pathname === "/file" && <FileClaim />}
+        {pathname === "/file/ai" && <AiFiling />}
         {claimMatch && (
           <ClaimTracking claimId={decodeURIComponent(claimMatch[1])} />
         )}
-        {pathname !== "/" && pathname !== "/file" && !claimMatch && <NotFound />}
+        {pathname !== "/" &&
+          pathname !== "/file" &&
+          pathname !== "/file/ai" &&
+          !claimMatch && <NotFound />}
       </main>
       <SiteFooter />
     </MetaContext.Provider>

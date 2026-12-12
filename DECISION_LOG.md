@@ -32,3 +32,10 @@ fractional line values still match the ±1 tolerance.
 S1 reminders update counters but never status_updated_at. On docs-complete and on NCB
 confirm=true, triage re-runs transactionally so the claim leaves DOCS_PENDING /
 CUSTOMER_CONFIRMATION_PENDING automatically.
+14:40: The backend is the single payout calculator: the customer view now exposes the
+engine's flags, ClaimTracking renders the stored breakdown only (no client-side maths),
+and NCB eligibility is derived from the server's R6 decision (status + NCB_ADVISORY
+flag) instead of a recomputed payout-vs-NCB comparison.
+14:50: Zero-dep is re-checked when ops approves (claim row → policy row lock order), so a
+claim estimated with the benefit but approved after two other approvals is recomputed
+without it; concurrent approvals serialize on the same locks.

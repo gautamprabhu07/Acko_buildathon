@@ -129,7 +129,7 @@ function PayoutViz({ payout, estimateTotal }) {
   );
 }
 
-function StatusPanel({ detail, onAct }) {
+function StatusPanel({ detail, inSync, onAct }) {
   const [status, setStatus] = useState("");
   const [note, setNote] = useState("");
   const [amount, setAmount] = useState("");
@@ -140,16 +140,20 @@ function StatusPanel({ detail, onAct }) {
   const options = NEXT_ACTIONS[claim.status] ?? [];
   const tri = claim.triage ?? {};
   const approving = status === "APPROVED" || status === "FAST_TRACK_APPROVED";
+  // Authoritative payout: the backend's breakdown value when present, else the
+  // cached triage estimate. Same source the payout card displays.
+  const authoritativePayable = claim.payout?.breakdown?.estimated_payable_inr ?? tri.estimated_payable_inr;
+  const disabled = busy || !inSync;
 
   const submitStatus = async () => {
-    if (!status) return;
+    if (!status || !inSync) return;
     setBusy(true);
     setErr(null);
     const body = { status, note: note.trim() || undefined };
     if (approving) {
       const amt = parseInt(amount, 10);
       if (Number.isFinite(amt)) body.approved_amount_inr = amt;
-      else if ((tri.estimated_payable_inr ?? null) !== null) body.approved_amount_inr = tri.estimated_payable_inr;
+      else if ((authoritativePayable ?? null) !== null) body.approved_amount_inr = authoritativePayable;
     }
     const ok = await onAct(
       () => api.changeStatus(claim.claim_id, body),
@@ -166,7 +170,7 @@ function StatusPanel({ detail, onAct }) {
   };
 
   const submitNote = async () => {
-    if (!note.trim()) return;
+    if (!note.trim() || !inSync) return;
     setBusy(true);
     const ok = await onAct(() => api.addNote(claim.claim_id, note.trim()), "Note added to the timeline");
     setBusy(false);
@@ -174,10 +178,10 @@ function StatusPanel({ detail, onAct }) {
   };
 
   return (
-    <div className="action-bar">
+    <div className="action-bar" title={inSync ? undefined : "Actions disabled while another claim loads"}>
       <div className="field">
         <label>Change status</label>
-        <select value={status} onChange={(e) => setStatus(e.target.value)} disabled={busy}>
+        <select value={status} onChange={(e) => setStatus(e.target.value)} disabled={disabled}>
           <option value="">{options.length ? "Choose next status…" : "No transition available"}</option>
           {options.map((s) => (
             <option key={s} value={s}>
@@ -191,7 +195,7 @@ function StatusPanel({ detail, onAct }) {
           <label>Approved amount ₹</label>
           <input
             inputMode="numeric"
-            placeholder={tri.estimated_payable_inr != null ? String(tri.estimated_payable_inr) : "0"}
+            placeholder={authoritativePayable != null ? String(authoritativePayable) : "0"}
             value={amount}
             onChange={(e) => setAmount(e.target.value.replace(/[^0-9]/g, ""))}
           />
@@ -204,13 +208,13 @@ function StatusPanel({ detail, onAct }) {
           placeholder="Why? e.g. verified estimate with garage"
           value={note}
           onChange={(e) => setNote(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && (status ? submitStatus() : submitNote())}
+          onKeyDown={(e) => e.key === "Enter" && inSync && (status ? submitStatus() : submitNote())}
         />
       </div>
-      <button className="btn teal" onClick={submitStatus} disabled={busy || !status}>
+      <button className="btn teal" onClick={submitStatus} disabled={disabled || !status}>
         Apply status
       </button>
-      <button className="btn ghost" onClick={submitNote} disabled={busy || !note.trim()}>
+      <button className="btn ghost" onClick={submitNote} disabled={disabled || !note.trim()}>
         Add note only
       </button>
       {err && <span className="field-error">{err}</span>}
@@ -253,6 +257,10 @@ export function Detail({ detail, error, selectedId, meta, onAct, onClear }) {
       </div>
     );
   }
+
+  // Actions must only ever target the claim whose full record is loaded:
+  // while selectedId ≠ detail (a different claim is loading), disable them.
+  const inSync = detail != null && detail.claim_id === selectedId;
 
   const { policy, garage, estimate, triage, payout } = detail;
   const sla = slaState(detail);
@@ -468,7 +476,7 @@ export function Detail({ detail, error, selectedId, meta, onAct, onClear }) {
         </Card>
       </div>
 
-      <StatusPanel detail={detail} onAct={onAct} />
+      <StatusPanel detail={detail} inSync={inSync} onAct={onAct} />
     </div>
   );
 }

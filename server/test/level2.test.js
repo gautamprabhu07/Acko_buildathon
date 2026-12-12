@@ -514,3 +514,67 @@ test("auto-closed claims are excluded from duplicate detection (B2)", async () =
   }));
   assert.ok(!r.body.flags.includes("DUPLICATE_SUSPECTED"), JSON.stringify(r.body.flags));
 });
+
+// Ops approval re-checks zero-dep at approval time (M-5), and concurrent
+// approvals can't push more than two claims through the benefit.
+test("ops approvals re-check zero-dep: the third approval loses the benefit, even under concurrency", async () => {
+  await reset();
+  // MP-1001: zero-dep, no approved claims this year. Three >₹25,000 claims →
+  // R8 MANUAL_REVIEW at filing, all three estimated WITH zero-dep (₹31,000).
+  const make = (id, date) => claim({
+    claim_id: id,
+    policy_no: "MP-1001",
+    claim_type: "accident",
+    incident_date: date,
+    reported_at: `${date}T10:00:00`,
+    garage_id: "G-01",
+    estimate: [
+      { item: "bumper", part_type: "plastic", amount_inr: 30000 },
+      { item: "labour", part_type: "labour", amount_inr: 2000 },
+    ],
+  });
+  const ids = ["TC-ZDA", "TC-ZDB", "TC-ZDC"];
+  const dates = ["2026-09-05", "2026-10-05", "2026-11-05"];
+  for (const [id, date] of ids.map((id, i) => [id, dates[i]])) {
+    const r = await post("/api/claims", make(id, date));
+    assert.equal(r.body.status, "MANUAL_REVIEW", id);
+    assert.equal(r.body.estimated_payable_inr, 31000, `${id} estimated with zero-dep`);
+    assert.ok(!r.body.flags.includes("ZERO_DEP_EXHAUSTED"), id);
+  }
+
+  // Approve the first two — both keep the benefit.
+  const a = await post("/api/ops/claims/TC-ZDA/status", { status: "APPROVED" });
+  assert.equal(a.body.to, "APPROVED");
+  assert.ok(!a.body.payout_recomputed, "first approval keeps the zero-dep estimate");
+  const b = await post("/api/ops/claims/TC-ZDB/status", { status: "APPROVED" });
+  assert.ok(!b.body.payout_recomputed, "second approval keeps the zero-dep estimate");
+
+  // The third approval must lose the benefit: 2 already approved this year.
+  const c = await post("/api/ops/claims/TC-ZDC/status", { status: "APPROVED" });
+  assert.ok(c.body.payout_recomputed, "third approval recomputes the payout");
+  assert.equal(c.body.payout_recomputed.to_inr, 16000); // 15000 + 2000 − 1000
+  const stored = (await query("select * from claims where claim_id='TC-ZDC'")).rows[0];
+  assert.equal(stored.estimated_payable_inr, 16000);
+  assert.equal(stored.approved_amount_inr, 16000, "approved amount follows the recomputed payout");
+  assert.ok((stored.flags ?? []).includes("ZERO_DEP_EXHAUSTED"));
+  assert.equal(stored.payout_breakdown.zero_dep_applied, false);
+  const detail = await get("/api/ops/claims/TC-ZDC");
+  assert.ok(detail.body.history.some((h) => h.action === "PAYOUT_RECOMPUTED"));
+
+  // Concurrency: reset, re-file the three, approve the last two in parallel —
+  // the policy-row lock must let exactly one of them keep the benefit.
+  await reset();
+  for (const [id, date] of ids.map((id, i) => [id, dates[i]])) {
+    await post("/api/claims", make(id, date));
+  }
+  await post("/api/ops/claims/TC-ZDA/status", { status: "APPROVED" });
+  const raced = await Promise.all([
+    post("/api/ops/claims/TC-ZDB/status", { status: "APPROVED" }),
+    post("/api/ops/claims/TC-ZDC/status", { status: "APPROVED" }),
+  ]);
+  const payouts = raced.map((r) => r.body.payout_recomputed ? r.body.payout_recomputed.to_inr : 31000);
+  assert.deepEqual([...payouts].sort((x, y) => x - y), [16000, 31000],
+    "exactly one of the two racing approvals keeps zero-dep");
+  const exhausted = raced.find((r) => r.body.payout_recomputed);
+  assert.equal(exhausted.body.payout_recomputed.reason.includes("M-5"), true);
+});

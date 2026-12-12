@@ -241,7 +241,18 @@ plus `history` (every change: actor, action, from/to status, note, details) and
 `notifications` (the outbox for this claim).
 
 ### POST /api/ops/claims/:claimId/status — `{ "status": "APPROVED", "note?": "…", "approved_amount_inr?": 6750 }`
-Status transition, audited. Response: `{ "claim_id", "from", "to", "status_updated_at" }`.
+Status transition, audited. Response: `{ "claim_id", "from", "to", "status_updated_at", "payout_recomputed?" }`.
+
+**Approving a claim** (any of `FAST_TRACK_APPROVED` / `APPROVED` / `SETTLED`) re-checks
+zero-dep eligibility at approval time (M-5): the claim and policy rows are locked,
+other claims already approved in the policy year are counted, and if the two-claim
+limit is already taken the payout is recomputed without the benefit —
+`estimated_payable_inr`, `payout_breakdown` and the `ZERO_DEP_EXHAUSTED` flag are
+updated, a `PAYOUT_RECOMPUTED` audit row is written, and `approved_amount_inr`
+follows unless ops set an explicit amount. The lock order (claim → policy)
+serializes concurrent approvals, so two simultaneous approvals can't both consume
+the last zero-dep slot. `payout_recomputed` is `{ "from_inr", "to_inr", "reason" }`
+and appears only when the payout changed.
 
 ### POST /api/ops/claims/:claimId/notes — `{ "note": "Called customer…" }`
 Timeline note without a status change.

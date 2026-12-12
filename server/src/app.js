@@ -2,6 +2,7 @@ import express from "express";
 import cors from "cors";
 import { FLAG_MEANINGS, DOC_LABELS, STATUSES, CLAIM_TYPES, REQUIRED_DOCUMENTS } from "./lib/constants.js";
 import { labelDocuments } from "./lib/rules/documents.js";
+import { exclusionReasons } from "./lib/rules/flags.js";
 import {
   getPolicy,
   getGarage,
@@ -33,7 +34,7 @@ function flagDetails(flags) {
   return (flags ?? []).map((f) => ({ flag: f, meaning: FLAG_MEANINGS[f] ?? null }));
 }
 
-function nextStepsFor(claim) {
+function nextStepsFor(claim, history = []) {
   switch (claim.status) {
     case "DOCS_PENDING": {
       const missing = claim.missing_documents ?? [];
@@ -43,11 +44,28 @@ function nextStepsFor(claim) {
       steps.push("You'll get a reminder if we're still waiting. Claims auto-close after 3 reminders and 15 days.");
       return steps;
     }
-    case "CUSTOMER_CONFIRMATION_PENDING":
+    case "CUSTOMER_CONFIRMATION_PENDING": {
+      // Once the customer has answered the R6 advisory, the "confirm" prompt is
+      // stale - say what their recorded choice means for the claim instead.
+      const decision = lastEntry(history, "NCB_DECISION");
+      if (decision) {
+        const continued =
+          decision.details?.confirm === true || /confirmed|proceed/i.test(decision.note ?? "");
+        return continued
+          ? [
+              "You chose to continue with the claim. A claims executive will confirm the next step.",
+              "No payout is made until the claim is reviewed.",
+            ]
+          : [
+              "You chose to keep your no-claim bonus. A claims executive will confirm the claim is closed.",
+              "No payout is made on this claim.",
+            ];
+      }
       return [
         "This payout is smaller than the no-claim bonus you'd lose at renewal. Confirm whether you want to go ahead.",
         "If you withdraw the claim, your NCB discount stays intact.",
       ];
+    }
     case "FAST_TRACK_APPROVED":
     case "APPROVED":
       return [
@@ -61,8 +79,21 @@ function nextStepsFor(claim) {
       return ["A claims executive is reviewing your claim. They may call you for details.", "No action needed from you right now."];
     case "SETTLED":
       return ["This claim is settled. Nothing more to do."];
-    case "REJECTED":
-      return ["This claim was rejected. The reason is on the timeline; you can reply to that message."];
+    case "REJECTED": {
+      const reason = rejectionReason(claim, history);
+      if (!reason) {
+        return [
+          "This claim was rejected. Contact support with your claim number if you need the details.",
+          "No payout is made on a rejected claim.",
+        ];
+      }
+      return [
+        reason.fromNote
+          ? `This claim was rejected. ${reason.text}`
+          : `This claim was rejected because ${reason.text}.`,
+        "No payout is made on a rejected claim.",
+      ];
+    }
     case "REJECT_RECOMMENDED":
       return ["A reviewer is doing a final check before any decision reaches you."];
     case "AUTO_CLOSED":
@@ -70,6 +101,33 @@ function nextStepsFor(claim) {
     default:
       return ["We'll update you here as your claim moves."];
   }
+}
+
+/** Closed claims keep their records, but never ask the customer for anything. */
+const CLOSED_STATUSES = ["REJECTED", "SETTLED", "AUTO_CLOSED"];
+
+// Seed/import bookkeeping is not an explanation the customer should see.
+const INTERNAL_NOTE = /imported from seed|level\s*2|stub/i;
+
+function lastEntry(history = [], action) {
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    if (history[i].action === action) return history[i];
+  }
+  return null;
+}
+
+/**
+ * Why a closed claim was declined: the latest customer-visible note wins, else
+ * the declarations that exclude cover. Null when neither exists - never invent
+ * a reason for a historical claim.
+ */
+function rejectionReason(claim, history) {
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const note = history[i].note;
+    if (note && !INTERNAL_NOTE.test(note)) return { text: note, fromNote: true };
+  }
+  const reasons = exclusionReasons(claim.declarations ?? {});
+  return reasons.length ? { text: reasons.join(" and "), fromNote: false } : null;
 }
 
 /** What the customer sees for one claim: plain-language payout and next steps. */
@@ -94,6 +152,8 @@ function customerClaimView(bundle) {
     // see why the payout is what it is (null on pre-automation seed claims).
     breakdown: claim.payout_breakdown,
   };
+  const closed = CLOSED_STATUSES.includes(claim.status);
+  const missing = closed ? [] : claim.missing_documents ?? [];
   return {
     claim_id: claim.claim_id,
     claim_type: claim.claim_type,
@@ -114,13 +174,16 @@ function customerClaimView(bundle) {
     documents: {
       submitted: documents,
       required: REQUIRED_DOCUMENTS[claim.claim_type] ?? [],
-      missing: claim.missing_documents ?? [],
-      missing_labels: labelDocuments(claim.missing_documents ?? []),
+      // A closed claim never has outstanding documents; the customer can't (and
+      // shouldn't) act on them.
+      missing,
+      missing_labels: labelDocuments(missing),
+      action_required: !closed && missing.length > 0,
     },
     estimate,
     payout,
     ncb_at_stake_inr: ncbAtStake(claim),
-    next_steps: nextStepsFor(claim),
+    next_steps: nextStepsFor(claim, history),
     timeline: history.map((h) => ({
       occurred_at: h.occurred_at,
       actor: h.actor,
@@ -278,6 +341,13 @@ app.get("/api/claims/:claimId", async (req, res) => {
 
 app.post("/api/claims/:claimId/documents", async (req, res) => {
   try {
+    const bundle = await getClaimBundle(req.params.claimId);
+    if (!bundle) return res.status(404).json({ error: `Unknown claim "${req.params.claimId}"` });
+    if (CLOSED_STATUSES.includes(bundle.claim.status))
+      return res
+        .status(409)
+        .json({ error: "This claim is closed, so documents can no longer be added." });
+
     const result = await submitDocuments(
       req.params.claimId,
       req.body?.documents,
@@ -293,6 +363,16 @@ app.post("/api/claims/:claimId/documents", async (req, res) => {
 // Customer answers the NCB advisory (R6): confirm and continue, or withdraw for ops to close.
 app.post("/api/claims/:claimId/ncb-decision", async (req, res) => {
   try {
+    const bundle = await getClaimBundle(req.params.claimId);
+    if (!bundle) return res.status(404).json({ error: `Unknown claim "${req.params.claimId}"` });
+    const { claim, history } = bundle;
+    if (claim.status !== "CUSTOMER_CONFIRMATION_PENDING" || !(claim.flags ?? []).includes("NCB_ADVISORY"))
+      return res
+        .status(409)
+        .json({ error: "This claim has no no-claim bonus choice open." });
+    if (lastEntry(history, "NCB_DECISION"))
+      return res.status(409).json({ error: "A no-claim bonus decision was already recorded." });
+
     const result = await ncbDecision(req.params.claimId, req.body?.confirm);
     res.json(result);
   } catch (err) {

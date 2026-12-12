@@ -8,6 +8,7 @@ import {
   buildNotifications,
   notificationTemplates,
 } from "../lib/rules/engine.js";
+import { calculatePayout } from "../lib/rules/payout.js";
 import { APPROVED_STATUSES, CLAIM_TYPES, STATUSES } from "../lib/constants.js";
 
 // ---------------------------------------------------------------- errors
@@ -575,7 +576,13 @@ export async function ncbDecision(claimId, confirm) {
   }
 }
 
-/** Ops changes the status; every change lands in the audit trail. */
+/**
+ * Ops changes the status; every change lands in the audit trail. Approving a
+ * claim re-checks zero-dep eligibility at approval time (M-5): the policy row is
+ * locked, other already-approved claims in the policy year are counted, and if
+ * the two-claim limit is taken the payout is recomputed without the benefit —
+ * so concurrent approvals can't share it either.
+ */
 export async function opsChangeStatus(claimId, status, note, approvedAmountInr) {
   const claim = await getClaim(claimId);
   if (!claim) throw new ValidationError(`Unknown claim "${claimId}"`, 404);
@@ -586,24 +593,105 @@ export async function opsChangeStatus(claimId, status, note, approvedAmountInr) 
   const client = await pool.connect();
   try {
     await client.query("begin");
+
+    // Serialize on the claim, then on the policy, so two simultaneous approvals
+    // on one policy can't both see the same approved-claim count.
+    const locked = (
+      await client.query("select * from claims where claim_id = $1 for update", [claimId])
+    ).rows[0];
+
+    let payoutAdjustment = null;
+    let payable = locked.estimated_payable_inr;
+    let breakdown = locked.payout_breakdown;
+    let flags = locked.flags ?? [];
+
+    if (APPROVED_STATUSES.includes(status) && locked.policy_no) {
+      const policy = (
+        await client.query("select * from policies where policy_no = $1 for update", [
+          locked.policy_no,
+        ])
+      ).rows[0];
+      if (policy?.zero_dep_addon) {
+        const { rows: others } = await client.query(
+          `select claim_id, status, incident_date from claims
+           where policy_no = $1 and claim_id <> $2`,
+          [locked.policy_no, claimId]
+        );
+        const otherApproved = approvedInYear(others, policy);
+        const zeroDepAvailable = otherApproved < 2; // M-5 at approval time
+
+        const estimate = (
+          await client.query(
+            `select item, part_type, amount_inr from claim_estimate_lines
+             where claim_id = $1 order by line_no`,
+            [claimId]
+          )
+        ).rows;
+        const recomputed = calculatePayout({
+          policy,
+          claim: {
+            claim_type: locked.claim_type,
+            incident_date: locked.incident_date,
+            estimate,
+          },
+          zeroDepAvailable,
+        });
+
+        if (recomputed.estimated_payable_inr !== locked.estimated_payable_inr) {
+          payable = recomputed.estimated_payable_inr;
+          breakdown = recomputed.breakdown;
+          if (!zeroDepAvailable && !flags.includes("ZERO_DEP_EXHAUSTED"))
+            flags = [...flags, "ZERO_DEP_EXHAUSTED"];
+          payoutAdjustment = {
+            from_inr: locked.estimated_payable_inr,
+            to_inr: payable,
+            reason: `Zero-dep benefit unavailable at approval: ${otherApproved} claims already approved in this policy year (M-5)`,
+          };
+          await addHistory(client, {
+            claimId,
+            occurredAt: now,
+            actor: "ENGINE",
+            action: "PAYOUT_RECOMPUTED",
+            fromStatus: locked.status,
+            toStatus: locked.status,
+            note: `Payout recomputed at approval: ₹${payoutAdjustment.from_inr} → ₹${payoutAdjustment.to_inr}. ${payoutAdjustment.reason}`,
+            details: payoutAdjustment,
+          });
+          await client.query(
+            `update claims set estimated_payable_inr = $2, payout_breakdown = $3, flags = $4
+             where claim_id = $1`,
+            [claimId, payable, JSON.stringify(breakdown), JSON.stringify(flags)]
+          );
+        }
+      }
+    }
+
     await client.query(
       `update claims set status = $2, status_updated_at = $3,
-           approved_amount_inr = coalesce($4, approved_amount_inr)
+           approved_amount_inr = coalesce($4, case when $5 then $6 else approved_amount_inr end)
        where claim_id = $1`,
-      [claimId, status, now, approvedAmountInr ?? null]
+      [claimId, status, now, approvedAmountInr ?? null, payoutAdjustment ? true : false, payable]
     );
     await addHistory(client, {
       claimId,
       occurredAt: now,
       actor: "OPS",
       action: "STATUS_CHANGED",
-      fromStatus: claim.status,
+      fromStatus: locked.status,
       toStatus: status,
       note: note ?? null,
-      details: approvedAmountInr != null ? { approved_amount_inr: approvedAmountInr } : null,
+      details: {
+        ...(approvedAmountInr != null ? { approved_amount_inr: approvedAmountInr } : {}),
+        ...(payoutAdjustment ?? {}),
+      },
     });
     await client.query("commit");
-    return { from: claim.status, to: status, status_updated_at: now };
+    return {
+      from: locked.status,
+      to: status,
+      status_updated_at: now,
+      ...(payoutAdjustment ? { payout_recomputed: payoutAdjustment } : {}),
+    };
   } catch (err) {
     await client.query("rollback");
     throw err;

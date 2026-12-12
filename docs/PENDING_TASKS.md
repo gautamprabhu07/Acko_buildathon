@@ -12,9 +12,10 @@ concurrency-safe zero-dep accounting, tested and verified against practice_expec
 Implemented in `server/src/lib/rules/` (payout.js, flags.js, engine.js, documents.js,
 notifications.js) and `server/src/repo/sla.js`. Remaining nice-to-haves:
 
-- [ ] Recompute the payout when ops approves a 3rd zero-dep claim that was estimated
-      with the benefit still available (filing-time accounting is correct; approval-time
-      recheck would be belt-and-braces).
+- [x] Recompute the payout when ops approves a 3rd zero-dep claim that was estimated
+      with the benefit still available — done: `opsChangeStatus` re-checks the
+      approved-claim count under a policy-row lock at approval time (regression test
+      covers the sequential and the concurrent case).
 
 ## Track B — customer app (:3000, `apps/customer`)
 - [ ] File a claim: policy number + reg no → claim type → incident date + description →

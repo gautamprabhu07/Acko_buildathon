@@ -1,5 +1,45 @@
 # ClaimDesk
 
+> **This branch (`v2/improvements`) is post-buildathon work**, built with Claude on supervisor feedback. The original submission is commit `d32244c`. Everything below the V2 section describes that release.
+
+## V2: what changed
+
+- Customers upload real photos and documents. They no longer enter parts or repair costs.
+- A third app for garages: accept a job, record findings and estimate lines, submit.
+- Officers assign a garage, ask for revisions or more documents, and make the final decision.
+- Theft claims need no garage or estimate.
+- The payout comes from the same engine, and shows as not calculated until a garage reports.
+
+| Part | Port |
+|---|---|
+| Customer app | 3000 |
+| Ops app | 3001 |
+| Garage app | 3002 |
+| API (`/api/v2`) | 8000 |
+
+```
+npm install
+npm run migrate && npm run reset
+npm run dev:api          # then dev:customer, dev:ops, dev:garage, each in its own terminal
+npm run demo:codes       # officer and garage sign-in codes
+```
+
+`.env` needs `DATABASE_URL`, `DEMO_SECRET` (16+ random characters) and, for the AI agents, `API_KEY`.
+Customers sign in with policy number and vehicle registration.
+Uploads are stored in `server/uploads/` (not committed); a reset deletes them.
+`npm test` resets the database it points at, so use a development database.
+
+Details: [docs/V2_CONTRACT.md](docs/V2_CONTRACT.md) and [docs/IMPROVEMENT_LOG.md](docs/IMPROVEMENT_LOG.md).
+
+### Known limitations
+
+- Sign-in is a demo boundary, not production identity.
+- The original `/api/ops` routes and `/api/admin/reset` have no authentication. Run this locally only.
+- The AI agents cannot see photos or documents.
+
+---
+
+
 Motor claims for both sides of the counter: a customer app for filing and tracking a
 claim, and an ops app for the claims team — one backend, one database.
 

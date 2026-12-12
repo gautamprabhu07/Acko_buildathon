@@ -721,8 +721,11 @@ export async function changeStatusLocked(client, claimId, status, note, approved
 
     // A recompute wins over an older, higher figure sent by the screen.
     if (payoutAdjustment && approvedAmountInr != null) approvedAmountInr = Math.min(approvedAmountInr, payable);
-    if (approvedAmountInr != null && payable != null && approvedAmountInr > payable)
-      throw new ValidationError(`approved_amount_inr can't exceed the payout of ${payable}`);
+    if (approvedAmountInr != null) {
+      // Seed claims carry no computed payout; the IDV is then the ceiling (M-2).
+      const cap = payable ?? (await client.query("select idv_inr from policies where policy_no = $1", [locked.policy_no])).rows[0].idv_inr;
+      if (approvedAmountInr > cap) throw new ValidationError(`approved_amount_inr can't exceed ${cap}`);
+    }
 
     await client.query(
       `update claims set status = $2, status_updated_at = $3,

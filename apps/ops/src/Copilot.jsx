@@ -1,49 +1,25 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
-import { formatINR } from "./format.js";
+import { formatINR, sentence } from "./format.js";
 
-const SUGGESTIONS = ["Review this claim", "Explain the payout", "Draft customer message"];
+const SUGGESTIONS = [
+  "Review the garage assessment",
+  "Explain the difference between estimate and payable amount",
+  "Identify missing evidence",
+  "Explain the risk flags",
+  "Draft a request for additional documents",
+  "Recommend the next decision",
+];
 
 const DECISION_META = {
-  APPROVE: { label: "Approve", tone: "good" },
-  REJECT_RECOMMENDED: { label: "Recommend rejection", tone: "bad" },
-  ESCALATE: { label: "Escalate", tone: "warn" },
-  NEED_MORE_INFO: { label: "Need more info", tone: "warn" },
+  APPROVE: { label: "Approve", tone: "good", needs: "APPROVE" },
+  REJECT_RECOMMENDED: { label: "Recommend rejection", tone: "bad", needs: "REJECT" },
+  ESCALATE: { label: "Escalate", tone: "warn", needs: "ESCALATE" },
+  NEED_MORE_INFO: { label: "Need more information", tone: "warn", needs: "REQUEST_DOCUMENTS" },
 };
 
-// How a recommendation maps onto transitions the ops API already accepts.
-// The officer still confirms before anything is applied (StatusPanel rules).
-const DECISION_ACTION = {
-  APPROVE: {
-    status: "APPROVED",
-    label: "Apply approval",
-    body: (rec) => ({
-      status: "APPROVED",
-      approved_amount_inr: rec.approve_amount_inr,
-      note: rec.rationale,
-    }),
-    describe: (rec) =>
-      `Set status to APPROVED with amount ${formatINR(rec.approve_amount_inr)} and record the AI rationale as a note`,
-  },
-  REJECT_RECOMMENDED: {
-    status: "REJECT_RECOMMENDED",
-    label: "Apply rejection",
-    body: (rec) => ({ status: "REJECT_RECOMMENDED", note: rec.rationale }),
-    describe: () => "Set status to REJECT RECOMMENDED and record the AI rationale as a note",
-  },
-  ESCALATE: {
-    status: "SENIOR_REVIEW",
-    label: "Escalate to senior review",
-    body: (rec) => ({ status: "SENIOR_REVIEW", note: rec.rationale }),
-    describe: () => "Set status to SENIOR REVIEW and record the AI rationale as a note",
-  },
-  NEED_MORE_INFO: {
-    status: "DOCS_PENDING",
-    label: "Back to docs pending",
-    body: (rec) => ({ status: "DOCS_PENDING", note: rec.rationale }),
-    describe: () => "Set status to DOCS PENDING and record the AI rationale as a note",
-  },
-};
+/** Only **bold** is interpreted; everything else stays plain text. */
+const rich = (text) => text.split("**").map((part, i) => (i % 2 ? <strong key={i}>{part}</strong> : part));
 
 function ToolTrace({ calls }) {
   if (!calls?.length) return null;
@@ -70,227 +46,159 @@ function ToolTrace({ calls }) {
 }
 
 /**
- * Level 3B AI reviewer copilot. Mounted inside the detail pane for
- * MANUAL_REVIEW / SENIOR_REVIEW claims only. All state is keyed to the claim:
- * switching claims resets the conversation (the effect on claimId), and
- * `inSync` disables every consequential action while a different claim loads.
+ * Reviewer copilot (Level 3B, V2). It never writes: "Review and apply" only
+ * opens the officer's own confirmation dialog, pre-filled. A recommendation is
+ * bound to the claim version it was made for and dropped when that changes.
+ * The parent remounts this per claim, so nothing carries across claims.
  */
-export function Copilot({ claimId, inSync, onAct }) {
-  const [turns, setTurns] = useState([]); // {role, content, tool_calls?, recommendation?}
+export function Copilot({ claim, onPropose }) {
+  const [turns, setTurns] = useState([]);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(null);
+  const [failure, setFailure] = useState(null); // {message, question}
   const [input, setInput] = useState("");
-  const [draft, setDraft] = useState(""); // editable customer message
-  const [dismissed, setDismissed] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const [lastQuestion, setLastQuestion] = useState(null);
-  const scrollRef = useRef(null);
-  const lastRecRef = useRef(null);
-
-  // Conversation, recommendation and draft are bound to this claim only.
-  useEffect(() => {
-    setTurns([]);
-    setError(null);
-    setDraft("");
-    setDismissed(false);
-    setCopied(false);
-    setLastQuestion(null);
-    lastRecRef.current = null;
-  }, [claimId]);
+  const [rec, setRec] = useState(null); // {…recommendation, version}
+  const [draft, setDraft] = useState("");
+  const [stale, setStale] = useState(false);
+  const [status, setStatus] = useState(null);
+  const versionRef = useRef(claim.version);
+  const threadRef = useRef(null);
+  versionRef.current = claim.version;
 
   useEffect(() => {
-    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
+    api.aiStatus().then(setStatus).catch(() => setStatus(null));
+  }, []);
+
+  useEffect(() => {
+    if (rec && rec.version !== claim.version) {
+      setRec(null);
+      setDraft("");
+      setStale(true);
+    }
+  }, [claim.version, rec]);
+
+  useEffect(() => {
+    threadRef.current?.scrollTo({ top: threadRef.current.scrollHeight });
   }, [turns, busy]);
 
-  const rec = dismissed ? null : lastRecRef.current;
-
-  const send = async (text) => {
-    const question = (text ?? input).trim();
+  const send = async (question, history = turns) => {
     if (!question || busy) return;
+    const messages = [...history.map((t) => ({ role: t.role, content: t.content })), { role: "user", content: question }];
+    setTurns([...history, { role: "user", content: question }]);
     setInput("");
-    setError(null);
-    // The API expects the full conversation including the new user turn.
-    const history = [...turns.map((t) => ({ role: t.role, content: t.content })), { role: "user", content: question }];
-    setTurns((ts) => [...ts, { role: "user", content: question }]);
+    setFailure(null);
+    setStale(false);
+    setRec(null);
     setBusy(true);
     try {
-      const res = await api.aiReview(claimId, history);
+      const res = await api.aiReview(claim.claim_id, messages);
       setTurns((ts) => [
         ...ts,
-        {
-          role: "assistant",
-          content: res.message,
-          tool_calls: res.tool_calls ?? [],
-          recommendation: res.recommendation ?? null,
-        },
+        { role: "assistant", content: res.message || "No answer text was returned.", tool_calls: res.tool_calls ?? [], none: !res.recommendation },
       ]);
       if (res.recommendation) {
-        lastRecRef.current = res.recommendation;
-        setDismissed(false);
-        if (res.recommendation.customer_message) setDraft(res.recommendation.customer_message);
+        if (res.claim_version !== versionRef.current) setStale(true);
+        else {
+          setRec({ ...res.recommendation, version: res.claim_version });
+          setDraft(res.recommendation.customer_message ?? "");
+        }
       }
     } catch (e) {
-      setError(e.message);
-      setLastQuestion(question);
-      setTurns((ts) => ts.slice(0, ts.length)); // keep history; retry re-sends the question
+      setFailure({ message: e.message, question });
     } finally {
       setBusy(false);
     }
   };
 
-  const accept = async (decision) => {
-    if (!rec || !inSync) return;
-    const act = DECISION_ACTION[decision];
-    const amount =
-      decision === "APPROVE" && rec.approve_amount_inr != null ? ` for ${formatINR(rec.approve_amount_inr)}` : "";
-    const ok = window.confirm(
-      `Apply the AI recommendation to ${claimId}?\n\n` +
-        `${act.describe(rec)}.\n\nThis is a real status change through the ops API and will appear in the audit trail.`
-    );
-    if (!ok) return;
-    const done = await onAct(
-      () => api.changeStatus(claimId, act.body(rec)),
-      `${claimId}: ${act.status.replaceAll("_", " ")} applied from the AI recommendation${amount}`
-    );
-    if (done) setDismissed(true);
+  const meta = rec && DECISION_META[rec.decision];
+  const allowed = meta && claim.allowed_actions.includes(meta.needs);
+  const apply = () => {
+    if (rec.version !== claim.version || !allowed) return;
+    if (rec.decision === "NEED_MORE_INFO") onPropose({ type: "request", reason: draft });
+    else if (rec.decision === "APPROVE") onPropose({ type: "decision", decision: "APPROVE", note: rec.rationale, amount: rec.approve_amount_inr });
+    else if (rec.decision === "ESCALATE") onPropose({ type: "decision", decision: "ESCALATE", note: rec.rationale });
+    else onPropose({ type: "decision", decision: "REJECT", note: draft });
   };
-
-  const copyDraft = async () => {
-    try {
-      await navigator.clipboard.writeText(draft);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
-    } catch {
-      // clipboard unavailable — the textarea is still selectable manually
-    }
-  };
+  const theft = claim.claim_type === "theft";
+  const incomplete =
+    claim.payout_state === "PENDING_ASSESSMENT" ||
+    claim.documents.missing.length > 0 ||
+    (claim.intake_version === 2 && !theft && claim.assessment_state !== "ACCEPTED");
 
   return (
     <section className="card ai-card">
       <h3>
-        AI review copilot{" "}
-        <span className="ai-badge" title="Read-only investigation; recommendations apply only after your confirmation">
-          assistant
-        </span>
+        <span>AI review copilot</span>
+        <span className="card-aside">Suggestions only · you decide</span>
       </h3>
       <div className="body ai-body">
-        <div className="ai-thread" ref={scrollRef}>
-          {turns.length === 0 && !busy && (
-            <div className="ai-empty">
-              <p>
-                Ask the copilot to investigate this claim with read-only tools. It can pull the
-                claim bundle, policy history, payout breakdown, flags and the rulebook — and draft
-                a recommendation for you to confirm or dismiss.
-              </p>
-              <div className="ai-suggest">
-                {SUGGESTIONS.map((s) => (
-                  <button key={s} className="btn ghost" onClick={() => send(s)} disabled={busy}>
-                    {s}
-                  </button>
-                ))}
-              </div>
+        {status && !status.ok && <div className="warn-note">AI is not configured on this server. Requests will fail until it is.</div>}
+        {incomplete && <p className="warn-note">The evidence for this claim is incomplete (assessment or documents). Treat any answer as provisional.</p>}
+        <div className="ai-thread" ref={threadRef} aria-live="polite">
+          {turns.map((t, i) => (
+            <div key={i} className={`ai-msg ${t.role}`}>
+              <div className="ai-msg-text">{t.role === "assistant" ? rich(t.content) : t.content}</div>
+              <ToolTrace calls={t.tool_calls} />
+              {t.none && <div className="hint">No recommendation was submitted for this question.</div>}
             </div>
-          )}
-          {turns.map((t, i) =>
-            t.role === "user" ? (
-              <div key={i} className="ai-msg user">
-                {t.content}
-              </div>
-            ) : (
-              <div key={i} className="ai-msg assistant">
-                <div className="ai-msg-text">{t.content}</div>
-                <ToolTrace calls={t.tool_calls} />
-              </div>
-            )
-          )}
-          {busy && <div className="ai-msg assistant typing">Investigating… (the agent is running tools)</div>}
+          ))}
+          {busy && <div className="ai-msg assistant typing">Investigating…</div>}
         </div>
 
-        {error && (
-          <div className="ai-error">
-            <span>{error}</span>
-            <button className="btn ghost" onClick={() => send(lastQuestion)}>
+        {failure && (
+          <div className="ai-error" role="alert">
+            <span>{failure.message}</span>
+            <button className="btn ghost" disabled={busy} onClick={() => send(failure.question, turns.slice(0, -1))}>
               Retry
             </button>
           </div>
         )}
 
+        <div className="ai-suggest">
+          {SUGGESTIONS.filter((s) => !theft || !/garage|estimate and payable/.test(s)).map((s) => (
+            <button key={s} className="chip" onClick={() => send(s)} disabled={busy}>
+              {s}
+            </button>
+          ))}
+        </div>
+
+        <form className="ai-input" onSubmit={(e) => { e.preventDefault(); send(input.trim()); }}>
+          <input type="text" aria-label="Ask the copilot" placeholder="Ask about this claim" value={input} onChange={(e) => setInput(e.target.value)} disabled={busy} />
+          <button className="btn teal" disabled={busy || !input.trim()}>Ask</button>
+        </form>
+
+        {stale && <div className="warn-note">The claim changed, so the earlier recommendation was cleared. Ask again.</div>}
+
         {rec && (
-          <div className={`ai-rec tone-${DECISION_META[rec.decision]?.tone ?? "warn"}`}>
+          <div className={`ai-rec tone-${meta?.tone ?? "warn"}`}>
             <div className="ai-rec-head">
-              <strong>Proposed decision: {DECISION_META[rec.decision]?.label ?? rec.decision}</strong>
-              {rec.approve_amount_inr != null && <span className="amt">{formatINR(rec.approve_amount_inr)}</span>}
+              <strong>AI suggests: {meta?.label ?? sentence(rec.decision)}</strong>
+              {rec.approve_amount_inr != null && <span>{formatINR(rec.approve_amount_inr)}</span>}
             </div>
             <div className="ai-rec-why">{rec.rationale}</div>
-            <ul className="ai-evidence">
-              {rec.evidence.map((e, i) => (
-                <li key={i}>{e}</li>
-              ))}
-            </ul>
-            {(rec.clause_refs ?? []).length > 0 && (
+            {rec.evidence?.length > 0 ? (
+              <ul className="ai-evidence">{rec.evidence.map((e, i) => <li key={i}>{e}</li>)}</ul>
+            ) : (
+              <p className="warn-note">No supporting evidence was listed. Do not rely on this suggestion.</p>
+            )}
+            {rec.clause_refs?.length > 0 && (
               <div className="ai-clauses">
-                {rec.clause_refs.map((c) => (
-                  <span key={c} className="doc-tag have">
-                    {c}
-                  </span>
-                ))}
+                Clauses: {rec.clause_refs.map((c) => <span key={c} className="doc-tag">{c}</span>)}
               </div>
             )}
-            {rec.decision === "NEED_MORE_INFO" && (rec.missing_info ?? []).length > 0 && (
-              <div className="ai-missing">
-                Missing: {rec.missing_info.join(" · ")}
-              </div>
-            )}
+            {rec.missing_info?.length > 0 && <div className="ai-missing">Still unknown: {rec.missing_info.join(" · ")}</div>}
+            <div className="ai-draft">
+              <label htmlFor="draft">Customer message draft (editable; nothing is sent from here)</label>
+              <textarea id="draft" rows={4} value={draft} onChange={(e) => setDraft(e.target.value)} />
+            </div>
             <div className="ai-rec-actions">
-              {DECISION_ACTION[rec.decision] && (
-                <button className="btn teal" onClick={() => accept(rec.decision)} disabled={busy || !inSync}
-                  title={inSync ? undefined : "Disabled while another claim loads"}>
-                  {DECISION_ACTION[rec.decision].label}
-                </button>
-              )}
-              <button className="btn ghost" onClick={() => setDismissed(true)} disabled={busy}>
-                Dismiss
+              <button className="btn teal" onClick={apply} disabled={!allowed || busy}>
+                {rec.decision === "NEED_MORE_INFO" ? "Edit and request documents" : "Review and apply"}
               </button>
-              <span className="ai-confirm-note">
-                Applying changes the claim status through the ops API — always confirmed by you.
-              </span>
+              <button className="btn ghost" onClick={() => setRec(null)}>Dismiss</button>
+              {!allowed && <span className="ai-confirm-note">This action isn't available on the claim right now.</span>}
             </div>
           </div>
         )}
-
-        {draft && (
-          <div className="ai-draft">
-            <label>Draft customer message (editable — copy, then send via the note or your own channel)</label>
-            <textarea
-              rows={4}
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              placeholder="The copilot's customer message draft appears here when it proposes a decision."
-            />
-            <div className="ai-draft-actions">
-              <button className="btn ghost" onClick={copyDraft} disabled={!draft.trim()}>
-                {copied ? "Copied ✓" : "Copy message"}
-              </button>
-              <button className="btn ghost" onClick={() => setDraft("")} disabled={!draft.trim()}>
-                Clear
-              </button>
-            </div>
-          </div>
-        )}
-
-        <div className="ai-input">
-          <input
-            type="text"
-            placeholder="Ask about this claim… e.g. why is depreciation ₹10,400?"
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && send()}
-            disabled={busy}
-          />
-          <button className="btn teal" onClick={() => send()} disabled={busy || !input.trim()}>
-            {busy ? "…" : "Ask"}
-          </button>
-        </div>
       </div>
     </section>
   );

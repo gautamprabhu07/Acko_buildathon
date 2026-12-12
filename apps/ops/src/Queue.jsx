@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { api } from "./api.js";
 import {
   formatINR,
+  payoutCell,
   ageLabel,
   slaState,
+  slaReason,
   SLA_LABEL,
   urgencyScore,
   formatDate,
@@ -24,13 +25,30 @@ const STATUS_TONE = {
 
 const HOT_FLAGS = new Set(["POLICY_INACTIVE", "EXCLUSION", "TOTAL_LOSS_CANDIDATE"]);
 
+// Chart colour per status family (compact, consistent with badges)
+const STATUS_BAR_COLOR = {
+  DOCS_PENDING: "#d99a1b",
+  MANUAL_REVIEW: "#0e7268",
+  SENIOR_REVIEW: "#24425a",
+  CUSTOMER_CONFIRMATION_PENDING: "#7d9aa8",
+  REJECT_RECOMMENDED: "#a13530",
+  FAST_TRACK_APPROVED: "#3f9d63",
+  APPROVED: "#3f9d63",
+  SETTLED: "#2f6b3c",
+  REJECTED: "#a13530",
+  AUTO_CLOSED: "#c9c0ae",
+};
+
 const SORTS = [
+  ["urgency", "Urgency (ranked, reasons shown)"],
   ["status_updated_at", "Last update"],
-  ["urgency", "Urgency (SLA + flags)"],
   ["reported_at", "Reported date"],
   ["estimated_payable_inr", "Payout"],
   ["claim_id", "Claim ID"],
 ];
+
+const URGENCY_EXPLAIN =
+  "Ranking: 1pt per 24h in current status + 3 for a B5 SLA breach + 1 when due soon + 1 per flag + 2 when documents are missing + 1 for high value. Hover a row to see its reasons.";
 
 function Metric({ value, label, hint, tone }) {
   return (
@@ -42,7 +60,40 @@ function Metric({ value, label, hint, tone }) {
   );
 }
 
-export function Queue({ claims, metrics, meta, loadError, selectedId, onOpen, onQueryChange, onRetry }) {
+/** Compact single-bar status distribution — real counts from the queue. */
+function StatusDistribution({ claims }) {
+  const counts = useMemo(() => {
+    const m = new Map();
+    for (const c of claims) m.set(c.status, (m.get(c.status) ?? 0) + 1);
+    return [...m.entries()].sort((a, b) => b[1] - a[1]);
+  }, [claims]);
+  const total = claims.length || 1;
+
+  return (
+    <div className="dist">
+      <div className="dist-bar" role="img" aria-label="Claims by status">
+        {counts.map(([s, n]) => (
+          <span
+            key={s}
+            className="dist-seg"
+            style={{ width: `${(n / total) * 100}%`, background: STATUS_BAR_COLOR[s] ?? "#888" }}
+            title={`${s.replaceAll("_", " ")} — ${n} claim${n > 1 ? "s" : ""}`}
+          />
+        ))}
+      </div>
+      <div className="dist-legend">
+        {counts.map(([s, n]) => (
+          <span key={s} className="dist-item" title={s}>
+            <i style={{ background: STATUS_BAR_COLOR[s] ?? "#888" }} />
+            {s.replaceAll("_", " ").toLowerCase()} <b>{n}</b>
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export function Queue({ claims, metrics, meta, loadError, selectedId, activeClaimId, onOpen, onQueryChange, onRetry, overview }) {
   const [q, setQ] = useState("");
   const [status, setStatus] = useState("");
   const [claimType, setClaimType] = useState("");
@@ -76,14 +127,12 @@ export function Queue({ claims, metrics, meta, loadError, selectedId, onOpen, on
     return () => clearTimeout(t);
   }, [query, onQueryChange]);
 
-  // server fetches with the same params via App's poller; the table rows come
-  // from props, but urgency sorting happens here (client-side).
   const rows = useMemo(() => {
     if (!claims) return null;
     let r = [...claims];
     if (openOnly) r = r.filter((c) => slaState(c) !== "closed");
     if (sort === "urgency") {
-      r.sort((a, b) => urgencyScore(b) - urgencyScore(a));
+      r.sort((a, b) => urgencyScore(b).score - urgencyScore(a).score);
       if (order === "asc") r.reverse();
     }
     return r;
@@ -92,38 +141,42 @@ export function Queue({ claims, metrics, meta, loadError, selectedId, onOpen, on
   const hasFilters = q || status || claimType || flag || docsMissing;
 
   return (
-    <main className="queue-pane">
+    <main className={`queue-pane ${overview ? "overview" : ""}`}>
       {metrics && (
-        <div className="metrics">
+        <div className="metrics" title="Counts cover the whole queue; SLA states follow the B5 job rules">
           <Metric value={metrics.open} label="Open claims" hint={`of ${metrics.total} total`} />
           <Metric
             value={metrics.breach}
-            label="SLA breach"
+            label="B5 breaches"
             tone={metrics.breach ? "tone-danger" : ""}
-            hint={metrics.warn ? `+${metrics.warn} at risk` : "none at risk"}
+            hint={metrics.warn ? `+${metrics.warn} due within 12h` : "none due soon"}
           />
-          <Metric value={metrics.docsPending} label="Awaiting docs" hint="open, documents missing" />
+          <Metric value={metrics.docsPending} label="Awaiting docs" hint="open · documents missing" />
           <Metric
             value={metrics.approvedToday}
-            label="Approved"
+            label="In approved states"
             tone="tone-teal"
-            hint="approved / fast-tracked"
+            hint="approved / fast-tracked now"
           />
           <Metric
             value={formatINR(metrics.payable)}
-            label="Est. payable (all)"
-            hint="engine estimate, queue-wide"
+            label="Est. payable · all claims"
+            hint="engine estimates, queue-wide"
           />
         </div>
       )}
 
+      {overview && claims && claims.length > 0 && <StatusDistribution claims={claims} />}
+
       <div className="toolbar">
         <input
           type="search"
-          placeholder="Search claim ID, reg no, holder, description…"
+          placeholder="Search claim ID, reg no, holder, description…  (press /)"
           value={q}
           onChange={(e) => setQ(e.target.value)}
+          onKeyDown={(e) => e.key === "Escape" && setQ("")}
           aria-label="Search claims"
+          data-search
         />
         <select value={status} onChange={(e) => setStatus(e.target.value)} aria-label="Status filter">
           <option value="">All statuses</option>
@@ -141,7 +194,7 @@ export function Queue({ claims, metrics, meta, loadError, selectedId, onOpen, on
             </option>
           ))}
         </select>
-        <select value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Sort">
+        <select value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Sort" title={URGENCY_EXPLAIN}>
           {SORTS.map(([v, l]) => (
             <option key={v} value={v}>
               Sort: {l}
@@ -216,11 +269,13 @@ export function Queue({ claims, metrics, meta, loadError, selectedId, onOpen, on
               <tr>
                 <th>Claim</th>
                 <th>Status</th>
-                <th>SLA</th>
+                <th title="Derived from the B5 job rules: 72h reminder clock, 15-day auto-close, 48h review limit">SLA (B5)</th>
                 <th>Age</th>
                 <th>Flags</th>
                 <th>Documents</th>
-                <th className="num">Payout ₹</th>
+                <th className="num" title="Engine estimate. “Pending” = not yet computed; ₹0 = computed and zero">
+                  Payout ₹
+                </th>
                 <th>Garage</th>
               </tr>
             </thead>
@@ -230,14 +285,24 @@ export function Queue({ claims, metrics, meta, loadError, selectedId, onOpen, on
                 const missing = c.missing_documents ?? [];
                 const flags = c.flags ?? [];
                 const closed = sla === "closed";
+                const urgency = sort === "urgency" ? urgencyScore(c) : null;
+                const payout = payoutCell(c.estimated_payable_inr);
+                // Highlight only the claim whose detail is actually loaded.
+                const active = activeClaimId === c.claim_id;
                 return (
                   <tr
                     key={c.claim_id}
-                    className={`${selectedId === c.claim_id ? "selected" : ""} ${closed ? "closed" : ""}`}
+                    className={`${active ? "selected" : ""} ${closed ? "closed" : ""}`}
                     onClick={() => onOpen(c.claim_id)}
+                    title={urgency && urgency.reasons.length ? `Why this rank: ${urgency.reasons.join(" · ")}` : undefined}
                   >
                     <td>
                       <span className="claim-id">{c.claim_id}</span>
+                      {urgency && (
+                        <span className="rank-badge" title={URGENCY_EXPLAIN}>
+                          #{urgency.score.toFixed(1)}
+                        </span>
+                      )}
                       <span className="sub">
                         {c.holder_first_name} · {c.vehicle_reg_no} · {c.claim_type}
                       </span>
@@ -249,11 +314,9 @@ export function Queue({ claims, metrics, meta, loadError, selectedId, onOpen, on
                       <span className="sub">{formatDate(c.incident_date)} incident</span>
                     </td>
                     <td>
-                      <span className={`sla-dot sla-${sla}`} title={SLA_LABEL[sla]} />
+                      <span className={`sla-dot sla-${sla}`} title={slaReason(c)} />
                       {SLA_LABEL[sla]}
-                      <span className="sub">
-                        upd. {ageLabel(c.status_updated_at)} ago
-                      </span>
+                      <span className="sub" title={slaReason(c)}>{slaReason(c)}</span>
                     </td>
                     <td>{ageLabel(c.reported_at)}</td>
                     <td>
@@ -273,7 +336,7 @@ export function Queue({ claims, metrics, meta, loadError, selectedId, onOpen, on
                       )}
                     </td>
                     <td className="num">
-                      {c.estimated_payable_inr ?? "—"}
+                      {payout ?? <span className="payout-pending">Pending</span>}
                       {c.approved_amount_inr != null && (
                         <span className="sub">app. {formatINR(c.approved_amount_inr)}</span>
                       )}

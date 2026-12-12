@@ -6,6 +6,12 @@ const inr = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 });
 export const formatINR = (v) =>
   v === null || v === undefined ? "—" : `₹${inr.format(v)}`;
 
+/** Compact payout for table cells: distinguishes zero (₹0) from not-yet-computed. */
+export function payoutCell(value) {
+  if (value === null || value === undefined) return null; // caller renders "Pending"
+  return `₹${inr.format(value)}`;
+}
+
 export function parseIST(s) {
   if (!s) return null;
   return new Date(s.length <= 10 ? `${s}T00:00:00` : s);
@@ -39,51 +45,115 @@ export function ageLabel(s) {
   return `${Math.floor(h / 24)}d ${Math.floor(h % 24)}h`;
 }
 
-// SLA policy (ops-facing, from the contract's B-rules framing):
-// an open claim should be touched within 24h, resolved within 72h.
-const OPEN_STATUSES = new Set([
-  "DOCS_PENDING",
-  "MANUAL_REVIEW",
-  "SENIOR_REVIEW",
-  "CUSTOMER_CONFIRMATION_PENDING",
-  "REJECT_RECOMMENDED",
-]);
+// ---------------------------------------------------------------- SLA (B5)
+// Mirrors server/src/repo/sla.js exactly — the B5 job's real rules:
+//   S1  DOCS_PENDING, <3 reminders: reminder due 72h after the last reminder
+//       (or status_updated_at when none sent)
+//   S2  DOCS_PENDING, 3 reminders: auto-close 15 days after status_updated_at
+//   S3  MANUAL_REVIEW / SENIOR_REVIEW: breach after 48h in the status
+// States B5 doesn't act on (CUSTOMER_CONFIRMATION_PENDING, REJECT_RECOMMENDED)
+// are shown as "monitoring" rather than given invented thresholds.
 
-export const isOpen = (status) => OPEN_STATUSES.has(status);
+const B5_REVIEW_STATUSES = new Set(["MANUAL_REVIEW", "SENIOR_REVIEW"]);
+const B5_UNTRACKED = new Set(["CUSTOMER_CONFIRMATION_PENDING", "REJECT_RECOMMENDED"]);
 
-/** "breach" | "warn" | "ok" | "closed" for a queue row. */
+export const isOpen = (status) =>
+  !["FAST_TRACK_APPROVED", "APPROVED", "SETTLED", "REJECTED", "AUTO_CLOSED"].includes(status);
+
+/**
+ * "breach" (B5 action due/overdue) | "warn" (within 12h of the B5 limit) |
+ * "ok" | "monitoring" (open, no B5 rule) | "closed".
+ */
 export function slaState(claim) {
-  if (!isOpen(claim.status)) return "closed";
-  const since = hoursSince(claim.status_updated_at) ?? 0;
-  const waitingOnCustomer = claim.status === "DOCS_PENDING" || claim.status === "CUSTOMER_CONFIRMATION_PENDING";
-  // Clock runs from the last status change; customer-pending claims get more slack.
-  const warnH = waitingOnCustomer ? 72 : 24;
-  const breachH = waitingOnCustomer ? 240 : 72;
-  if (since >= breachH) return "breach";
-  if (since >= warnH) return "warn";
-  return "ok";
+  const { status } = claim;
+  if (!isOpen(status)) return "closed";
+  if (status === "DOCS_PENDING") {
+    if ((claim.reminders_sent ?? 0) >= 3) {
+      const days = (hoursSince(claim.status_updated_at) ?? 0) / 24;
+      return days >= 15 ? "breach" : days >= 13 ? "warn" : "ok";
+    }
+    const since = claim.last_reminder_at ?? claim.status_updated_at;
+    const h = hoursSince(since) ?? 0;
+    return h >= 72 ? "breach" : h >= 60 ? "warn" : "ok";
+  }
+  if (B5_REVIEW_STATUSES.has(status)) {
+    const h = hoursSince(claim.status_updated_at) ?? 0;
+    return h > 48 ? "breach" : h >= 36 ? "warn" : "ok";
+  }
+  return "monitoring";
 }
 
 export const SLA_LABEL = {
-  breach: "SLA breach",
-  warn: "At risk",
+  breach: "B5 breach",
+  warn: "Due soon",
   ok: "On track",
+  monitoring: "Monitoring",
   closed: "Closed",
 };
 
-/**
- * Urgency score for client-side sorting: work older claims first, and pull
- * flagged / docs-missing / high-value claims up. Higher = more urgent.
- */
+/** One-line, human-readable reason for the SLA state (data-source: B5 clock). */
+export function slaReason(claim) {
+  const { status } = claim;
+  if (!isOpen(status)) return "Closed — no SLA clock";
+  if (status === "DOCS_PENDING") {
+    if ((claim.reminders_sent ?? 0) >= 3) {
+      const d = Math.floor((hoursSince(claim.status_updated_at) ?? 0) / 24);
+      return `Auto-close at 15 days · ${d}d since filing, 3 reminders sent`;
+    }
+    const since = claim.last_reminder_at ?? claim.status_updated_at;
+    const h = Math.floor(hoursSince(since) ?? 0);
+    return `Reminder due at 72h · ${h}h since ${claim.last_reminder_at ? "last reminder" : "filing"} (${claim.reminders_sent ?? 0}/3 sent)`;
+  }
+  if (B5_REVIEW_STATUSES.has(status)) {
+    const h = Math.floor(hoursSince(claim.status_updated_at) ?? 0);
+    return `Breach at 48h in review · ${h}h in ${status.replaceAll("_", " ")}`;
+  }
+  return "Open — B5 acts only on docs-pending and review states";
+}
+
+// ---------------------------------------------------------------- urgency
+// Transparent ranking: every point of the score comes with a stated reason.
+// Weights: 1pt per 24h waiting; +3 B5 breach; +1 due-soon; +1 per flag;
+// +2 docs missing; +1 high value (est. payout > ₹1,00,000).
+const HIGH_VALUE_INR = 100000;
+
 export function urgencyScore(claim) {
-  if (!isOpen(claim.status)) return -1;
+  const reasons = [];
+  let score = 0;
+  if (!isOpen(claim.status)) return { score: -1, reasons: ["Closed"] };
+
   const h = hoursSince(claim.status_updated_at) ?? 0;
-  let score = h / 24;
+  const waitPts = Math.min(10, h / 24);
+  if (waitPts >= 1) {
+    score += waitPts;
+    reasons.push(`${Math.floor(h)}h in ${claim.status.replaceAll("_", " ").toLowerCase()}`);
+  }
+
+  const sla = slaState(claim);
+  if (sla === "breach") {
+    score += 3;
+    reasons.push("B5 SLA breach");
+  } else if (sla === "warn") {
+    score += 1;
+    reasons.push("B5 limit due soon");
+  }
+
   const flags = claim.flags ?? [];
-  score += flags.length * 1.5;
-  if ((claim.missing_documents ?? []).length) score += 1;
-  if (flags.includes("POLICY_INACTIVE") || flags.includes("EXCLUSION")) score += 2;
-  if ((claim.estimated_payable_inr ?? 0) > 100000) score += 1;
-  if (slaState(claim) === "breach") score += 3;
-  return score;
+  if (flags.length) {
+    score += flags.length;
+    reasons.push(`${flags.length} flag${flags.length > 1 ? "s" : ""}: ${flags.join(", ")}`);
+  }
+
+  const missing = claim.missing_documents ?? [];
+  if (missing.length) {
+    score += 2;
+    reasons.push(`${missing.length} document${missing.length > 1 ? "s" : ""} missing`);
+  }
+
+  if ((claim.estimated_payable_inr ?? 0) > HIGH_VALUE_INR) {
+    score += 1;
+    reasons.push(`high value · est. ${formatINR(claim.estimated_payable_inr)}`);
+  }
+
+  return { score, reasons };
 }

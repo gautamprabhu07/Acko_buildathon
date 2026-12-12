@@ -60,19 +60,33 @@ export default function App() {
     return () => clearInterval(t);
   }, [loadQueue]);
 
-  const openClaim = useCallback(
-    async (claimId) => {
-      setSelectedId(claimId);
-      setDetailError(null);
-      setDetail(null);
-      try {
-        setDetail(await api.opsClaim(claimId));
-      } catch (e) {
-        setDetailError(e.message);
-      }
-    },
-    []
-  );
+  // "/" focuses search from anywhere (except while typing in a field).
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key !== "/" || ["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName)) return;
+      e.preventDefault();
+      document.querySelector("[data-search]")?.focus();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const openClaim = useCallback(async (claimId) => {
+    setSelectedId(claimId);
+    setDetailError(null);
+    setDetail(null);
+    try {
+      setDetail(await api.opsClaim(claimId));
+    } catch (e) {
+      setDetailError(e.message);
+    }
+  }, []);
+
+  const closeClaim = useCallback(() => {
+    setSelectedId(null);
+    setDetail(null);
+    setDetailError(null);
+  }, []);
 
   const refreshDetail = useCallback(async () => {
     if (!selectedId) return;
@@ -108,12 +122,16 @@ export default function App() {
     const docsPending = allClaims.filter(
       (c) => (c.missing_documents ?? []).length > 0 && slaState(c) !== "closed"
     ).length;
-    const approvedToday = allClaims.filter(
+    const approvedNow = allClaims.filter(
       (c) => ["APPROVED", "FAST_TRACK_APPROVED"].includes(c.status)
     ).length;
     const payable = allClaims.reduce((s, c) => s + (c.estimated_payable_inr ?? 0), 0);
-    return { total: allClaims.length, open: open.length, breach, warn, docsPending, approvedToday, payable };
+    return { total: allClaims.length, open: open.length, breach, warn, docsPending, approvedToday: approvedNow, payable };
   }, [allClaims]);
+
+  // Highlight follows the claim whose detail is actually loaded, never a
+  // stale selection from before a refresh/filter change.
+  const activeClaimId = detail?.claim_id ?? null;
 
   return (
     <div className="shell">
@@ -136,9 +154,11 @@ export default function App() {
           meta={meta}
           loadError={loadError}
           selectedId={selectedId}
+          activeClaimId={activeClaimId}
           onOpen={openClaim}
           onQueryChange={applyQuery}
           onRetry={loadQueue}
+          overview={!selectedId}
         />
         <Detail
           detail={detail}
@@ -146,7 +166,7 @@ export default function App() {
           selectedId={selectedId}
           meta={meta}
           onAct={act}
-          onClear={() => setSelectedId(null)}
+          onClear={closeClaim}
         />
       </div>
 

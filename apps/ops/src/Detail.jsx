@@ -1,6 +1,15 @@
 import React, { useMemo, useState } from "react";
 import { api } from "./api.js";
-import { formatINR, formatDate, formatDateTime, ageLabel, slaState, SLA_LABEL, isOpen } from "./format.js";
+import {
+  formatINR,
+  parseIST,
+  formatDate,
+  formatDateTime,
+  ageLabel,
+  slaState,
+  slaReason,
+  SLA_LABEL,
+} from "./format.js";
 
 const STATUS_TONE = {
   DOCS_PENDING: "st-open",
@@ -53,6 +62,73 @@ function KV({ rows }) {
   );
 }
 
+/**
+ * Payout visualization from the engine's actual breakdown (payout.js):
+ * a compact waterfall — gross estimate → depreciation → deductible → IDV cap
+ * → payable — plus per-line bars when line data exists. Renders only real data.
+ */
+function PayoutViz({ payout, estimateTotal }) {
+  const b = payout?.breakdown;
+  if (!b) return null;
+
+  const rows = [];
+  if (b.method === "theft") {
+    rows.push(["IDV", b.idv_inr], ["Deductible", -(b.deductible_inr ?? 0)]);
+  } else {
+    rows.push(
+      ["Gross estimate", b.gross_estimate_inr ?? estimateTotal],
+      ["Depreciation", -(b.total_depreciation_inr ?? 0)],
+      ["Deductible", -(b.deductible_inr ?? 0)]
+    );
+  }
+
+  const max = Math.max(...rows.map(([, v]) => Math.abs(v)), b.estimated_payable_inr ?? 0, 1);
+
+  return (
+    <div className="waterfall">
+      {rows.map(([label, v]) => (
+        <div key={label} className="wf-row">
+          <span className="wf-label">{label}</span>
+          <span className="wf-track">
+            <span
+              className={`wf-bar ${v < 0 ? "neg" : "pos"}`}
+              style={{ width: `${(Math.abs(v) / max) * 100}%` }}
+            />
+          </span>
+          <span className="wf-amt">{v < 0 ? `− ${formatINR(-v)}` : formatINR(v)}</span>
+        </div>
+      ))}
+      {b.capped_by_idv && (
+        <div className="wf-note">Capped by the policy IDV ({formatINR(b.idv_inr)}).</div>
+      )}
+      <div className="wf-row wf-total">
+        <span className="wf-label">Estimated payable</span>
+        <span className="wf-track">
+          <span className="wf-bar final" style={{ width: `${((b.estimated_payable_inr ?? 0) / max) * 100}%` }} />
+        </span>
+        <span className="wf-amt">{formatINR(b.estimated_payable_inr)}</span>
+      </div>
+      {b.note && <div className="wf-note">{b.note}</div>}
+      {(b.lines ?? []).length > 0 && (
+        <div className="wf-lines">
+          {b.lines.map((l, i) => (
+            <div key={i} className="wf-row" title={`${l.item} · ${l.part_type}`}>
+              <span className="wf-label">{l.item}</span>
+              <span className="wf-track">
+                <span
+                  className="wf-bar line"
+                  style={{ width: `${((l.payable_inr ?? 0) / max) * 100}%` }}
+                />
+              </span>
+              <span className="wf-amt">{formatINR(l.payable_inr)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function StatusPanel({ detail, onAct }) {
   const [status, setStatus] = useState("");
   const [note, setNote] = useState("");
@@ -75,7 +151,10 @@ function StatusPanel({ detail, onAct }) {
       if (Number.isFinite(amt)) body.approved_amount_inr = amt;
       else if ((tri.estimated_payable_inr ?? null) !== null) body.approved_amount_inr = tri.estimated_payable_inr;
     }
-    const ok = await onAct(() => api.changeStatus(claim.claim_id, body), `${claim.claim_id} → ${status.replaceAll("_", " ")}`);
+    const ok = await onAct(
+      () => api.changeStatus(claim.claim_id, body),
+      `${claim.claim_id} → ${status.replaceAll("_", " ")}`
+    );
     setBusy(false);
     if (ok) {
       setStatus("");
@@ -141,7 +220,6 @@ function StatusPanel({ detail, onAct }) {
 
 export function Detail({ detail, error, selectedId, meta, onAct, onClear }) {
   const docLabels = meta?.document_labels ?? {};
-
   const history = useMemo(() => detail?.history ?? [], [detail]);
   const notifications = detail?.notifications ?? [];
 
@@ -151,7 +229,7 @@ export function Detail({ detail, error, selectedId, meta, onAct, onClear }) {
         <div className="error-box">
           <div>{error}</div>
           <button className="btn" onClick={onClear}>
-            Back to queue
+            ← Back to queue
           </button>
         </div>
       </div>
@@ -163,7 +241,7 @@ export function Detail({ detail, error, selectedId, meta, onAct, onClear }) {
         <div className="placeholder">
           <div className="big">☰</div>
           <div>Select a claim from the queue to open the review workspace.</div>
-          <div style={{ fontSize: 12 }}>Search, filter and sort on the left. The full claim record opens here.</div>
+          <div style={{ fontSize: 12 }}>Press / to search. The full claim record opens here.</div>
         </div>
       </div>
     );
@@ -176,19 +254,27 @@ export function Detail({ detail, error, selectedId, meta, onAct, onClear }) {
     );
   }
 
-  const { policy, garage, estimate, triage } = detail;
+  const { policy, garage, estimate, triage, payout } = detail;
   const sla = slaState(detail);
   // Ops detail returns `documents` as a flat submitted array; the required set
   // comes from meta (B1 document table), missing from triage.
   const submitted = Array.isArray(detail.documents) ? detail.documents : detail.documents?.submitted ?? [];
-  const required = meta?.required_documents?.[detail.claim_type] ?? [...new Set([...submitted, ...(triage?.missing_documents ?? [])])];
+  const required =
+    meta?.required_documents?.[detail.claim_type] ??
+    [...new Set([...submitted, ...(triage?.missing_documents ?? [])])];
   const missing = triage?.missing_documents ?? required.filter((d) => !submitted.includes(d));
   const estTotal = (estimate ?? []).reduce((s, l) => s + (l.amount_inr ?? 0), 0);
+  // A fresh breakdown is more accurate than the cached triage estimate.
+  const payable = payout?.breakdown?.estimated_payable_inr ?? triage?.estimated_payable_inr;
+  const hasBreakdown = payout?.breakdown != null;
 
   return (
     <div className="detail-pane">
       <div className="detail-scroll">
         <div className="detail-head">
+          <button className="btn ghost back-btn" onClick={onClear}>
+            ← Queue
+          </button>
           <div className="grow">
             <h2>
               {detail.claim_id}{" "}
@@ -199,20 +285,50 @@ export function Detail({ detail, error, selectedId, meta, onAct, onClear }) {
             <div className="meta">
               {detail.claim_type} · incident {formatDate(detail.incident_date)} · reported{" "}
               {formatDateTime(detail.reported_at)} ({ageLabel(detail.reported_at)} ago) ·{" "}
-              <span className={`sla-dot sla-${sla}`} /> {SLA_LABEL[sla]} · {detail.reminders_sent ?? 0} reminders
+              <span className={`sla-dot sla-${sla}`} title={slaReason(detail)} />{" "}
+              <span title={slaReason(detail)}>{SLA_LABEL[sla]}</span> · {detail.reminders_sent ?? 0} reminders
             </div>
+            <div className="meta sla-reason">{slaReason(detail)}</div>
           </div>
-          <button className="btn ghost" onClick={onClear}>
-            Close
-          </button>
         </div>
 
-        <Card title={`Triage — routed by ${triage?.rule ?? "?"}`}>
-          <div className="triage-box">
-            <div className="rule">
-              {triage?.rule ? `Rule ${triage.rule}` : "Not triaged"}{" "}
-              {triage?.reason ? `— ${triage.reason}` : ""}
+        <Card title="Payout">
+          <div className="payout-line">
+            {payable != null ? (
+              <span className="amt">{formatINR(payable)}</span>
+            ) : (
+              <span className="amt payout-pending-big">Pending</span>
+            )}
+            <span>{payable != null ? "engine estimate" : "— engine has not computed a payout yet"}</span>
+            {detail.approved_amount_inr != null && (
+              <>
+                <span className="amt" style={{ color: "var(--teal)" }}>
+                  {formatINR(detail.approved_amount_inr)}
+                </span>
+                <span>approved</span>
+              </>
+            )}
+          </div>
+          {hasBreakdown ? (
+            <PayoutViz payout={payout} estimateTotal={estTotal} />
+          ) : (
+            <div className="wf-note">
+              {payable === 0
+                ? "Computed payout is ₹0 (depreciation/deductible offset the estimate)."
+                : "Line-by-line breakdown appears here once the engine computes it."}
             </div>
+          )}
+        </Card>
+
+        <Card title={`Routing — ${triage?.rule ? `rule ${triage.rule}` : "not triaged"}`}>
+          <div className="triage-box">
+            {triage?.reason ? (
+              <div className="reason">{triage.reason}</div>
+            ) : (
+              <div className="reason muted">
+                The triage engine has not assigned a rule to this claim yet.
+              </div>
+            )}
             {(triage?.flags ?? []).length > 0 && (
               <div style={{ marginTop: 6 }}>
                 {triage.flags.map((f) => (
@@ -222,21 +338,6 @@ export function Detail({ detail, error, selectedId, meta, onAct, onClear }) {
                   </div>
                 ))}
               </div>
-            )}
-          </div>
-        </Card>
-
-        <Card title="Payout">
-          <div className="payout-line">
-            <span className="amt">{formatINR(triage?.estimated_payable_inr)}</span>
-            <span>engine estimate</span>
-            {detail.approved_amount_inr != null && (
-              <>
-                <span className="amt" style={{ color: "var(--teal)" }}>
-                  {formatINR(detail.approved_amount_inr)}
-                </span>
-                <span>approved</span>
-              </>
             )}
           </div>
         </Card>
@@ -256,8 +357,8 @@ export function Detail({ detail, error, selectedId, meta, onAct, onClear }) {
           </div>
           {missing.length > 0 && (
             <div style={{ marginTop: 8, fontSize: 12.5, color: "var(--warn)" }}>
-              Waiting on {missing.length} document{missing.length > 1 ? "s" : ""}. The customer app shows
-              reminders; this claim auto-closes after 3 reminders and 15 days.
+              Waiting on {missing.length} document{missing.length > 1 ? "s" : ""}. Reminders fire per B5
+              (72h apart, 3 max); the claim auto-closes 15 days after filing if nothing arrives.
             </div>
           )}
         </Card>
@@ -272,10 +373,7 @@ export function Detail({ detail, error, selectedId, meta, onAct, onClear }) {
               ["Reg no", policy?.vehicle_reg_no],
               ["IDV", formatINR(policy?.idv_inr)],
               ["Policy period", policy ? `${formatDate(policy.start_date)} → ${formatDate(policy.end_date)}` : "—"],
-              [
-                "Active on incident",
-                policy?.active_on_incident_date ? "Yes" : "NO — check M-7",
-              ],
+              ["Active on incident", policy?.active_on_incident_date ? "Yes" : "NO — check M-7"],
               ["Zero-dep add-on", policy?.zero_dep_addon ? "Yes" : "No"],
               ["NCB %", policy?.ncb_percent ?? "—"],
               ["First registered", policy?.first_registration_date ? formatDate(policy.first_registration_date) : "—"],

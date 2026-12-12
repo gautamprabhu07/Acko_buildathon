@@ -598,11 +598,13 @@ async function ncbDecisionOnce(claimId, confirm) {
  * the two-claim limit is taken the payout is recomputed without the benefit —
  * so concurrent approvals can't share it either.
  */
-export async function opsChangeStatus(claimId, status, note, approvedAmountInr) {
-  return retryOnDeadlock(() => opsChangeStatusOnce(claimId, status, note, approvedAmountInr));
+export async function opsChangeStatus(claimId, status, note, approvedAmountInr, overrideWithdrawal) {
+  return retryOnDeadlock(() =>
+    opsChangeStatusOnce(claimId, status, note, approvedAmountInr, overrideWithdrawal)
+  );
 }
 
-async function opsChangeStatusOnce(claimId, status, note, approvedAmountInr) {
+async function opsChangeStatusOnce(claimId, status, note, approvedAmountInr, overrideWithdrawal) {
   const claim = await getClaim(claimId);
   if (!claim) throw new ValidationError(`Unknown claim "${claimId}"`, 404);
   if (!STATUSES.includes(status))
@@ -619,6 +621,26 @@ async function opsChangeStatusOnce(claimId, status, note, approvedAmountInr) {
     const locked = (
       await client.query("select * from claims where claim_id = $1 for update", [claimId])
     ).rows[0];
+
+    // The customer chose to withdraw this claim to keep their no-claim bonus
+    // (R6 answered with confirm:false): approval needs an explicit human
+    // override, so a routine approve can't accidentally pay out a withdrawn claim.
+    if (APPROVED_STATUSES.includes(status) && !overrideWithdrawal) {
+      const { rows: decisions } = await client.query(
+        `select details from claim_history
+         where claim_id = $1 and action = 'NCB_DECISION'
+         order by occurred_at desc, id desc limit 1`,
+        [claimId]
+      );
+      const lastDecision = decisions[0]?.details;
+      if (lastDecision && lastDecision.confirm === false) {
+        throw new ValidationError(
+          "The customer withdrew this claim to keep their no-claim bonus. " +
+            "To approve it anyway, send override_withdrawal: true — the override is recorded in the audit trail.",
+          409
+        );
+      }
+    }
 
     let payoutAdjustment = null;
     let payable = locked.estimated_payable_inr;
@@ -702,6 +724,7 @@ async function opsChangeStatusOnce(claimId, status, note, approvedAmountInr) {
       note: note ?? null,
       details: {
         ...(approvedAmountInr != null ? { approved_amount_inr: approvedAmountInr } : {}),
+        ...(overrideWithdrawal ? { ncb_withdrawal_overridden: true } : {}),
         ...(payoutAdjustment ?? {}),
       },
     });

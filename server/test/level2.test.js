@@ -578,3 +578,46 @@ test("ops approvals re-check zero-dep: the third approval loses the benefit, eve
   const exhausted = raced.find((r) => r.body.payout_recomputed);
   assert.equal(exhausted.body.payout_recomputed.reason.includes("M-5"), true);
 });
+
+test("an NCB-withdrawn claim cannot be approved without an explicit override", async () => {
+  await reset();
+  // MP-1009: NCB 50% × 7500 = 3750. Glass estimate 4749 → payout 3749 < 3750 → R6.
+  const r = await post("/api/claims", claim({
+    claim_id: "TC-NCBW",
+    policy_no: "MP-1009",
+    claim_type: "glass",
+    incident_date: "2026-12-08",
+    reported_at: "2026-12-08T09:00:00",
+    garage_id: "G-09",
+    documents_submitted: ["RC", "PHOTOS", "REPAIR_ESTIMATE"],
+    estimate: [{ item: "windshield", part_type: "glass", amount_inr: 4749 }],
+  }));
+  assert.equal(r.body.status, "CUSTOMER_CONFIRMATION_PENDING");
+
+  // Customer withdraws to keep the bonus.
+  const wd = await post("/api/claims/TC-NCBW/ncb-decision", { confirm: false });
+  assert.equal(wd.body.status, "CUSTOMER_CONFIRMATION_PENDING");
+
+  // A routine approve is refused.
+  const blocked = await post("/api/ops/claims/TC-NCBW/status", { status: "APPROVED" });
+  assert.equal(blocked.status, 409);
+  assert.ok(blocked.body.error.includes("withdrew"));
+
+  // Claim unchanged by the refused attempt.
+  const after = await get("/api/ops/claims/TC-NCBW");
+  assert.equal(after.body.status, "CUSTOMER_CONFIRMATION_PENDING");
+
+  // Explicit override works and is audited.
+  const ok = await post("/api/ops/claims/TC-NCBW/status", {
+    status: "APPROVED",
+    override_withdrawal: true,
+    note: "Customer called; confirmed they want the claim to proceed.",
+  });
+  assert.equal(ok.body.to, "APPROVED");
+  const detail = await get("/api/ops/claims/TC-NCBW");
+  const change = detail.body.history.find(
+    (h) => h.action === "STATUS_CHANGED" && h.to_status === "APPROVED"
+  );
+  assert.equal(change.details.ncb_withdrawal_overridden, true);
+  assert.equal(change.details.confirm, undefined); // the withdrawal itself isn't in this row
+});

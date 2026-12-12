@@ -428,7 +428,8 @@ app.post("/api/ops/claims/:claimId/status", async (req, res) => {
       req.params.claimId,
       req.body?.status,
       req.body?.note,
-      req.body?.approved_amount_inr
+      req.body?.approved_amount_inr,
+      req.body?.override_withdrawal === true
     );
     res.json({ claim_id: req.params.claimId, ...result });
   } catch (err) {

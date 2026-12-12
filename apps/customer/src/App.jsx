@@ -4,120 +4,76 @@ import FileClaim from "./screens/FileClaim.jsx";
 import AiFiling from "./screens/AiFiling.jsx";
 import ClaimTracking from "./screens/ClaimTracking.jsx";
 import { Link, useLocation } from "./lib/router.jsx";
-import { api } from "./lib/api.js";
-import { Mark } from "./components/icons.jsx";
+import { api, getSession } from "./lib/api.js";
 
-const MetaContext = createContext({ meta: null, metaError: false });
+const MetaContext = createContext({ meta: null });
+export const useMeta = () => useContext(MetaContext);
 
-export function useMeta() {
-  return useContext(MetaContext);
-}
-
-function SiteHeader({ pathname }) {
-  return (
-    <header className="site-header">
-      <div className="container header-inner">
-        <Link to="/" className="brand" aria-label="ClaimDesk home">
-          <Mark />
-          <span className="brand-name">ClaimDesk</span>
-          <span className="brand-sub">SureDrive</span>
-        </Link>
-        <nav className="site-nav" aria-label="Main">
-          <Link
-            to="/file/ai"
-            className="nav-link nav-link-ai"
-            aria-current={pathname === "/file/ai" ? "page" : undefined}
-          >
-            <span className="nav-ai-spark" aria-hidden="true">✦</span> File with AI
-          </Link>
-          <Link
-            to="/file"
-            className="nav-link"
-            aria-current={pathname === "/file" ? "page" : undefined}
-          >
-            File a claim
-          </Link>
-          <Link to="/#track" className="nav-link nav-link-quiet">
-            Track a claim
-          </Link>
-        </nav>
-      </div>
-    </header>
-  );
-}
-
-function SiteFooter() {
-  return (
-    <footer className="site-footer">
-      <div className="container footer-inner">
-        <p>ClaimDesk · A calmer way to claim.</p>
-        <p className="footer-note">
-          Demo experience for SureDrive motor insurance. Not a real insurer.
-        </p>
-      </div>
-    </footer>
-  );
+function useSession() {
+  const [session, setSession] = useState(getSession);
+  useEffect(() => {
+    const sync = () => setSession(getSession());
+    window.addEventListener("claimdesk:session", sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener("claimdesk:session", sync);
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
+  return session;
 }
 
 export default function App() {
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
+  const session = useSession();
   const [meta, setMeta] = useState(null);
   const [metaError, setMetaError] = useState(false);
+  const loadMeta = () => {
+    setMetaError(false);
+    api.meta().then(setMeta, () => setMetaError(true));
+  };
+  useEffect(loadMeta, []);
 
-  useEffect(() => {
-    let live = true;
-    api
-      .getMeta()
-      .then((data) => {
-        if (live) setMeta(data);
-      })
-      .catch(() => {
-        if (live) setMetaError(true);
-      });
-    return () => {
-      live = false;
-    };
-  }, []);
-
-  const claimMatch = pathname.match(/^\/claim\/([^/]+)\/?$/);
-
-  return (
-    <MetaContext.Provider value={{ meta, metaError }}>
-      <a className="skip-link" href="#main">
-        Skip to content
-      </a>
-      <SiteHeader pathname={pathname} />
-      <main id="main">
-        {pathname === "/" && <Home />}
-        {pathname === "/file" && <FileClaim />}
-        {pathname === "/file/ai" && <AiFiling />}
-        {claimMatch && (
-          <ClaimTracking claimId={decodeURIComponent(claimMatch[1])} />
-        )}
-        {pathname !== "/" &&
-          pathname !== "/file" &&
-          pathname !== "/file/ai" &&
-          !claimMatch && <NotFound />}
-      </main>
-      <SiteFooter />
-    </MetaContext.Provider>
+  const claim = pathname.match(/^\/claim\/([^/]+)\/?$/);
+  const link = (to, label) => (
+    <Link to={to} aria-current={pathname === to ? "page" : undefined}>{label}</Link>
   );
-}
 
-function NotFound() {
   return (
-    <div className="container narrow-page">
-      <p className="eyebrow">Page not found</p>
-      <h1 className="page-title">That page isn't here.</h1>
-      <p className="lede">
-        The link may be old, or there may be a typo. You can start a claim or
-        track an existing one from the home page.
-      </p>
-      <div className="actions">
-        <Link to="/" className="btn">
-          Go home
-        </Link>
-      </div>
-    </div>
+    <MetaContext.Provider value={{ meta }}>
+      <a className="skip-link" href="#main">Skip to content</a>
+      <header className="site">
+        <Link to="/" className="brand">ClaimDesk</Link>
+        <nav aria-label="Main">
+          {link("/", "My claims")}
+          {link("/file", "File a claim")}
+          {link("/file/ai", "Assistant")}
+        </nav>
+        {session && (
+          <button type="button" className="link signout" onClick={() => api.signOut()}>
+            Sign out<span className="who"> {session.display_name}</span>
+          </button>
+        )}
+      </header>
+      <main id="main">
+        {metaError && (
+          <div className="notice red banner" role="alert">
+            <p>ClaimDesk isn't responding.</p>
+            <button type="button" className="link" onClick={loadMeta}>Try again</button>
+          </div>
+        )}
+        {pathname === "/" && <Home session={session} />}
+        {pathname === "/file" && <FileClaim session={session} />}
+        {pathname === "/file/ai" && <AiFiling session={session} />}
+        {claim && <ClaimTracking claimId={decodeURIComponent(claim[1])} session={session} justFiled={search.includes("filed=1")} />}
+        {!claim && !["/", "/file", "/file/ai"].includes(pathname) && (
+          <div className="page narrow">
+            <h1>That page isn't here.</h1>
+            <Link to="/" className="btn">Go home</Link>
+          </div>
+        )}
+      </main>
+      <footer className="site">Demo experience for SureDrive motor insurance. Not a real insurer.</footer>
+    </MetaContext.Provider>
   );
 }

@@ -22,12 +22,16 @@ import {
 import { resetToSeed } from "./reset.js";
 import { runSlaJob } from "./repo/sla.js";
 import { aiRouter } from "./ai/routes.js";
+import { v2Router, guardLegacy } from "./v2/routes.js";
 import { query } from "./db.js";
 import { istNow } from "./lib/time.js";
 
 const app = express();
 app.use(cors()); // customer (3000) and ops (3001) are separate origins
 app.use(express.json({ limit: "1mb" }));
+
+app.use("/api/v2", v2Router);
+app.use("/api", guardLegacy); // V2 claims are reachable only through /api/v2
 
 // ---------------------------------------------------------------- shared
 
@@ -318,10 +322,11 @@ app.post("/api/admin/run-sla", async (req, res) => {
 // ---------------------------------------------------------------- customer app (port 3000)
 
 app.get("/api/claims", async (req, res) => {
-  const rows = await listClaims({
+  let rows = await listClaims({
     policy_no: req.query.policy_no,
     status: req.query.status,
   });
+  rows = rows.filter((c) => c.intake_version === 1);
   res.json({
     claims: rows.map((c) => ({
       claim_id: c.claim_id,
@@ -388,7 +393,8 @@ app.post("/api/claims/:claimId/ncb-decision", async (req, res) => {
 // ---------------------------------------------------------------- ops app (port 3001)
 
 app.get("/api/ops/claims", async (req, res) => {
-  const rows = await listClaims(req.query);
+  let rows = await listClaims(req.query);
+  rows = rows.filter((c) => c.intake_version === 1);
   res.json({
     claims: rows.map((c) => ({
       claim_id: c.claim_id,
@@ -456,7 +462,8 @@ app.get("/api/ops/notifications", async (req, res) => {
   if (req.query.template) where.push(`template = $${params.push(req.query.template)}`);
   const { rows } = await query(
     `select id, claim_id, recipient, template, message, created_at, meta
-     from notifications ${where.length ? `where ${where.join(" and ")}` : ""}
+     from notifications ${where.length ? `where ${where.join(" and ")} and` : "where"}
+       claim_id not in (select claim_id from claims where intake_version = 2)
      order by id desc limit 500`,
     params
   );

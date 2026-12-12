@@ -8,6 +8,7 @@
     "dev": "node --env-file=../.env --watch src/index.js",
     "start": "node --env-file=../.env src/index.js",
     "migrate": "node --env-file=../.env src/migrate.js",
+    "demo:codes": "node --env-file=../.env src/demo-codes.js",
     "reset": "node --env-file=../.env src/reset-cli.js",
     "test": "node --env-file=../.env --test --test-concurrency=1",
     "test:ai": "node --env-file=../.env --env-file=../.env.ai --test --test-concurrency=1 test/ai-agents.test.js"

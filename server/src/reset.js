@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runWriteTransaction } from "./db.js";
 import { missingDocuments } from "./lib/rules/documents.js";
+import { clearUploads } from "./v2/files.js";
 
 const DATA_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "data");
 
@@ -25,10 +26,10 @@ export function loadKitData() {
  */
 export async function resetToSeed() {
   const { policies, garages, seedClaims } = loadKitData();
-  return runWriteTransaction(async (client) => {
+  const counts = await runWriteTransaction(async (client) => {
     await client.query(
       `truncate table claim_history, notifications, claim_documents, claim_estimate_lines,
-                  claims, policies, garages restart identity cascade`
+                  claims, policies, garages, sessions, attachments restart identity cascade`
     );
 
     for (const p of policies) {
@@ -115,4 +116,6 @@ export async function resetToSeed() {
 
     return { policies: policies.length, garages: garages.length, claims: seedClaims.length };
   });
+  await clearUploads(); // evidence belongs to the claims just removed
+  return counts;
 }

@@ -1,6 +1,7 @@
 import app from "./app.js";
 import { runSlaJob } from "./repo/sla.js";
 import { istNow } from "./lib/time.js";
+import { cleanupUploads } from "./v2/files.js";
 
 const PORT = process.env.PORT ?? 8000;
 
@@ -22,3 +23,8 @@ setInterval(async () => {
     console.error("SLA job failed:", err.message);
   }
 }, SLA_INTERVAL_MS);
+
+// Abandoned uploads: swept at start and then daily.
+const sweep = () => cleanupUploads().catch((err) => console.error("Upload cleanup failed:", err.message));
+sweep();
+setInterval(sweep, 24 * 60 * 60 * 1000);

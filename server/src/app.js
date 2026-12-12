@@ -13,11 +13,13 @@ import {
   submitDocuments,
   opsChangeStatus,
   opsAddNote,
+  ncbDecision,
   ncbAtStake,
   policyActiveOn,
   ValidationError,
 } from "./repo/claims.js";
 import { resetToSeed } from "./reset.js";
+import { runSlaJob } from "./repo/sla.js";
 import { query } from "./db.js";
 import { istNow } from "./lib/time.js";
 
@@ -88,8 +90,9 @@ function customerClaimView(bundle) {
     estimated_payable_inr: claim.estimated_payable_inr,
     approved_amount_inr: claim.approved_amount_inr,
     customer_pays_garage: !claim.garage_network,
-    // Level 2 fills in the line-by-line depreciation breakdown for transparency.
-    breakdown: null,
+    // Line-by-line depreciation, deductible and IDV cap, so the customer can
+    // see why the payout is what it is (null on pre-automation seed claims).
+    breakdown: claim.payout_breakdown,
   };
   return {
     claim_id: claim.claim_id,
@@ -177,6 +180,12 @@ function opsClaimView(bundle) {
       flags: flagDetails(claim.flags),
       missing_documents: claim.missing_documents,
       estimated_payable_inr: claim.estimated_payable_inr,
+      ncb_at_stake_inr: ncbAtStake(claim),
+    },
+    payout: {
+      estimated_payable_inr: claim.estimated_payable_inr,
+      approved_amount_inr: claim.approved_amount_inr,
+      breakdown: claim.payout_breakdown,
     },
     history,
     notifications,
@@ -230,8 +239,11 @@ app.post("/api/claims", async (req, res) => {
 });
 
 app.post("/api/admin/run-sla", async (req, res) => {
-  // Level 2 (B5): reminders, auto-close and SLA breach alerts as of body.now.
-  res.json({ actions: [] });
+  const now = req.body?.now;
+  if (now && !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(now))
+    return res.status(400).json({ error: "now must be YYYY-MM-DDTHH:mm:ss (IST, no timezone suffix)" });
+  const actions = await runSlaJob(now);
+  res.json({ actions });
 });
 
 // ---------------------------------------------------------------- customer app (port 3000)
@@ -276,27 +288,15 @@ app.post("/api/claims/:claimId/documents", async (req, res) => {
   }
 });
 
-// Customer answers the NCB advisory (R6): confirm or withdraw the claim.
+// Customer answers the NCB advisory (R6): confirm and continue, or withdraw for ops to close.
 app.post("/api/claims/:claimId/ncb-decision", async (req, res) => {
-  const bundle = await getClaimBundle(req.params.claimId);
-  if (!bundle) return res.status(404).json({ error: `Unknown claim "${req.params.claimId}"` });
-  const confirm = req.body?.confirm;
-  if (typeof confirm !== "boolean")
-    return res.status(400).json({ error: "confirm must be true or false" });
-  const now = istNow();
-  await query(
-    `insert into claim_history (claim_id, occurred_at, actor, action, from_status, to_status, note, details)
-     values ($1,$2,'CUSTOMER','NCB_DECISION',$3,$3,$4,$5)`,
-    [
-      req.params.claimId,
-      now,
-      bundle.claim.status,
-      confirm ? "Customer confirmed: proceed with the claim despite the NCB impact." : "Customer withdrew the claim to keep the NCB discount.",
-      { confirm },
-    ]
-  );
-  // Level 2: on confirm, continue triage (R7/R8); on withdraw, close as WITHDRAWN/REJECTED by ops.
-  res.json({ claim_id: req.params.claimId, confirm, recorded_at: now });
+  try {
+    const result = await ncbDecision(req.params.claimId, req.body?.confirm);
+    res.json(result);
+  } catch (err) {
+    if (err instanceof ValidationError) return res.status(err.status).json({ error: err.message });
+    throw err;
+  }
 });
 
 // ---------------------------------------------------------------- ops app (port 3001)

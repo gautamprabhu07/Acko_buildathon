@@ -53,35 +53,54 @@ Files a claim. Body: one claim object in the shape of `data/practice_claims.json
 - Re-filing an existing `claim_id` is a no-op: no duplicate row, no new notifications, `201` with the stored state.
 - Unknown `policy_no` / `garage_id` → `404`; bad `claim_type` / dates → `400`, body `{ "error": "…" }`.
 
+The moment a claim is filed, the full Level 2 engine runs inside one transaction (with the
+policy row locked, so concurrent claims on one policy can't share the zero-dep benefit):
+payout (Part A), B2 flags, triage R1–R8 first-match-wins, audit rows and outbox messages.
+Ops sees the matched rule and reason on every claim; the customer sees the payout breakdown.
+
 Response (201) — the Part C shape, `notifications` lists template names, `ACK` always first:
 ```json
 {
   "claim_id": "PC-1",
-  "status": "MANUAL_REVIEW",
+  "status": "FAST_TRACK_APPROVED",
   "flags": [],
-  "estimated_payable_inr": null,
+  "estimated_payable_inr": 6750,
   "missing_documents": [],
-  "notifications": ["ACK"]
+  "notifications": ["ACK", "APPROVED"]
 }
 ```
 
-> ⚠️ Level 2 status: today the triage engine is a stub — it applies the B1 document check
-> (missing docs → `DOCS_PENDING`, otherwise `MANUAL_REVIEW`), writes `ACK` / `DOCS_MISSING`
-> notifications, and leaves `estimated_payable_inr` null. The full rules engine (R1–R8,
-> payout, flags) lands in the Level 2 phase and must reproduce `practice_expected.json`.
+Status → notifications (B4): `DOCS_PENDING` → `ACK, DOCS_MISSING`; `FAST_TRACK_APPROVED` →
+`ACK, APPROVED`; `CUSTOMER_CONFIRMATION_PENDING` → `ACK, NCB_ADVISORY`;
+`REJECT_RECOMMENDED` → `ACK` only — a human must confirm a rejection before the customer
+is told anything.
 
 ### POST /api/admin/run-sla
 
-Runs the SLA job as of a given moment (B5: reminders, auto-close, breach alerts).
+Runs the SLA job (B5) as of a given moment. Also runs on a schedule (hourly by default,
+configurable with `SLA_INTERVAL_MS`).
 
-Request body: `{ "now": "2026-12-12T18:00:00" }`
+- **S1** `DOCS_PENDING`, fewer than 3 reminders, at least 72h since the last reminder
+  (or since `status_updated_at` if none sent) → `REMINDER_SENT`; updates `reminders_sent`
+  and `last_reminder_at` but never `status_updated_at`.
+- **S2** `DOCS_PENDING`, 3 reminders, at least 15 days since `status_updated_at` →
+  `AUTO_CLOSED` (status change + customer message).
+- **S3** `MANUAL_REVIEW` / `SENIOR_REVIEW`, more than 48h since `status_updated_at` →
+  `SLA_BREACH` to the ops lead, **once per status period** (a new status resets the clock;
+  repeated runs don't re-alert).
+
+Each action is its own transaction: claim update, audit row and outbox row commit together.
+
+Request body: `{ "now": "2026-12-12T18:00:00" }` (omit `now` to use the server clock)
 
 Response:
 ```json
 { "actions": [ { "claim_id": "CL-0111", "action": "REMINDER_SENT" } ] }
 ```
 
-`action` ∈ `REMINDER_SENT | AUTO_CLOSED | SLA_BREACH`. Currently a stub returning `{ "actions": [] }`.
+`action` ∈ `REMINDER_SENT | AUTO_CLOSED | SLA_BREACH`. On the fresh seed at
+`2026-12-12T18:00:00` the actions are `CL-0111:REMINDER_SENT`, `CL-0113:AUTO_CLOSED`,
+`CL-0115:SLA_BREACH`.
 
 ---
 
@@ -125,10 +144,29 @@ Their claims list: `claim_id, claim_type, incident_date, status, status_updated_
   },
   "estimate": [ { "line_no": 1, "item": "Rear bumper", "part_type": "plastic", "amount_inr": 7000 } ],
   "payout": {
-    "estimated_payable_inr": null,
+    "estimated_payable_inr": 6750,
     "approved_amount_inr": null,
     "customer_pays_garage": false,
-    "breakdown": null
+    "breakdown": {
+      "method": "repair",
+      "car_age_months": 89,
+      "zero_dep_applied": false,
+      "lines": [
+        { "item": "Rear bumper", "part_type": "plastic", "amount_inr": 7000,
+          "depreciation_percent": 50, "depreciation_inr": 3500, "payable_inr": 3500 },
+        { "item": "Paint", "part_type": "paint", "amount_inr": 3000,
+          "depreciation_percent": 25, "depreciation_inr": 750, "payable_inr": 2250 },
+        { "item": "Labour", "part_type": "labour", "amount_inr": 2000,
+          "depreciation_percent": 0, "depreciation_inr": 0, "payable_inr": 2000 }
+      ],
+      "gross_estimate_inr": 12000,
+      "total_depreciation_inr": 4250,
+      "deductible_inr": 1000,
+      "subtotal_after_depreciation_inr": 7750,
+      "idv_inr": 380000,
+      "capped_by_idv": false,
+      "estimated_payable_inr": 6750
+    }
   },
   "ncb_at_stake_inr": 4000,
   "next_steps": [ "Share these documents: Driving licence, Garage repair estimate, Photos of the damage", "…" ],
@@ -137,15 +175,26 @@ Their claims list: `claim_id, claim_type, incident_date, status, status_updated_
 }
 ```
 
-- `payout.breakdown` is filled by Level 2: per-line depreciation, deductible, IDV cap — so the customer sees *why* the payout is what it is.
+- `payout.breakdown` is the engine's line-by-line calculation (depreciation per part,
+  car age, the ₹1,000 deductible, IDV cap); `method: "theft"` breakdowns show the IDV
+  minus the deductible. It is null only on pre-automation seed claims.
+- When the customer completes their documents and the claim leaves `DOCS_PENDING`, triage
+  runs again — the response of the documents endpoint reports the new `status` and any new
+  `notifications`.
 - `ncb_at_stake_inr` powers the "is this claim worth it?" moment (M-9, R6).
 
 ### POST /api/claims/:claimId/documents — `{ "documents": ["PHOTOS"], "note?": "…" }`
-Adds documents, recomputes the missing list, appends to the timeline.
-Response: `{ "added": ["PHOTOS"], "missing_documents": ["REPAIR_ESTIMATE"] }`.
+Adds documents, recomputes the missing list, appends to the timeline. If that completes
+the required set and the claim was `DOCS_PENDING`, triage runs again and the claim moves
+(e.g. → `FAST_TRACK_APPROVED` with an `APPROVED` message).
+Response: `{ "added": ["PHOTOS"], "missing_documents": [], "status": "FAST_TRACK_APPROVED", "notifications": ["APPROVED"] }`.
 
 ### POST /api/claims/:claimId/ncb-decision — `{ "confirm": true | false }`
-Customer's answer to the NCB advisory (R6). Recorded in the timeline; Level 2 continues or closes the claim accordingly.
+Customer's answer to the NCB advisory (R6), recorded in the timeline. With `confirm: true`
+the engine re-runs triage with R6 skipped and the claim proceeds (e.g. →
+`FAST_TRACK_APPROVED`); with `confirm: false` the customer is withdrawing — the decision is
+recorded and a human decides the final status (no automatic rejection).
+Response: `{ "claim_id", "confirm", "recorded_at", "status", "notifications" }`.
 
 ---
 
@@ -176,13 +225,20 @@ Full record: claim fields, `policy` (incl. `active_on_incident_date`), `garage`,
 ```json
 "triage": {
   "rule": "R7",
-  "reason": "payout ₹6,750 ≤ ₹25,000, network garage → fast track",
+  "reason": "R7: payout ₹6,750 ≤ ₹25,000 and Silk Board Motors is a network garage → fast track",
   "flags": [ { "flag": "EARLY_CLAIM", "meaning": "Incident is less than 15 days after the policy start date" } ],
   "missing_documents": [],
-  "estimated_payable_inr": 6750
+  "estimated_payable_inr": 6750,
+  "ncb_at_stake_inr": 4000
+},
+"payout": {
+  "estimated_payable_inr": 6750,
+  "approved_amount_inr": 6750,
+  "breakdown": { "method": "repair", "lines": [ "…same breakdown the customer sees…" ] }
 }
 ```
-plus `history` (every change: actor, action, from/to status, note, details) and `notifications` (the outbox for this claim).
+plus `history` (every change: actor, action, from/to status, note, details) and
+`notifications` (the outbox for this claim).
 
 ### POST /api/ops/claims/:claimId/status — `{ "status": "APPROVED", "note?": "…", "approved_amount_inr?": 6750 }`
 Status transition, audited. Response: `{ "claim_id", "from", "to", "status_updated_at" }`.

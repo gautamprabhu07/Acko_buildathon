@@ -133,7 +133,8 @@ test("a filed claim appears in the ops queue and ops actions reach the customer"
   const pc = JSON.parse(fs.readFileSync(path.join(DATA, "practice_claims.json"), "utf8")).claims[0];
   await post("/api/claims", pc);
 
-  const queue = await get("/api/ops/claims?status=MANUAL_REVIEW");
+  // PC-1: full docs, payout ₹6,750 ≤ ₹25,000, network garage → R7 fast track
+  const queue = await get("/api/ops/claims?status=FAST_TRACK_APPROVED");
   const ids = queue.body.claims.map((c) => c.claim_id);
   assert.ok(ids.includes(pc.claim_id), "filed claim must show in the ops queue");
 

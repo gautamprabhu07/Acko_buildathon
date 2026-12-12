@@ -1,8 +1,16 @@
 import { pool, query } from "../db.js";
 import { istNow } from "../lib/time.js";
-import { missingDocuments } from "../lib/rules/documents.js";
-import { triageClaim, ncbAtStake, policyActiveOn } from "../lib/rules/engine.js";
+import { missingDocuments, labelDocuments } from "../lib/rules/documents.js";
+import {
+  triageClaim,
+  ncbAtStake,
+  policyActiveOn,
+  buildNotifications,
+  notificationTemplates,
+} from "../lib/rules/engine.js";
 import { APPROVED_STATUSES, CLAIM_TYPES, STATUSES } from "../lib/constants.js";
+
+// ---------------------------------------------------------------- errors
 
 class ValidationError extends Error {
   constructor(message, status = 400) {
@@ -142,26 +150,45 @@ export async function addNotification(client, { claimId, recipient, template, me
   );
 }
 
-/** Next claim id: CL-XXXX, above the seed range (seed tops out at CL-0116). */
-export async function nextClaimId() {
-  const { rows } = await query(
-    `select coalesce(max(substring(claim_id from 4)::int), 100) + 1 as n
-     from claims where claim_id like 'CL-%'`
+/** Generated claim id from a sequence: safe under concurrency, above the seed range. */
+async function nextClaimId(client) {
+  const { rows } = await client.query(
+    `select 'CL-' || lpad(nextval('claim_claim_id_seq')::text, 4, '0') as id`
   );
-  const n = Math.max(rows[0].n, 200);
-  return `CL-${String(n).padStart(4, "0")}`;
+  return rows[0].id;
 }
 
-/** Approved claims on a policy whose incident date falls in the same policy year (M-5). */
-export async function approvedClaimsThisPolicyYear(policy, incidentDate) {
-  if (!policy) return 0;
+/** Part C response rebuilt from a stored row (used for idempotent re-files). */
+async function contractFromStored(row) {
   const { rows } = await query(
-    `select count(*)::int as n from claims
-     where policy_no = $1 and status = any($2)
-       and incident_date between $3 and $4`,
-    [policy.policy_no, APPROVED_STATUSES, policy.start_date, policy.end_date]
+    `select template from notifications where claim_id = $1 and recipient = 'CUSTOMER' order by id`,
+    [row.claim_id]
   );
-  return rows[0].n;
+  const seen = new Set();
+  const templates = [];
+  for (const r of rows) {
+    if (!seen.has(r.template)) {
+      seen.add(r.template);
+      templates.push(r.template);
+    }
+  }
+  return {
+    claim_id: row.claim_id,
+    status: row.status,
+    flags: row.flags,
+    estimated_payable_inr: row.estimated_payable_inr,
+    missing_documents: row.missing_documents,
+    notifications: templates,
+  };
+}
+
+function approvedInYear(others, policy) {
+  return others.filter(
+    (o) =>
+      APPROVED_STATUSES.includes(o.status) &&
+      o.incident_date >= policy.start_date &&
+      o.incident_date <= policy.end_date
+  ).length;
 }
 
 function validateClaimInput(input) {
@@ -175,57 +202,80 @@ function validateClaimInput(input) {
   if (!incidentDate) throw new ValidationError("incident_date is required");
   if (!/^\d{4}-\d{2}-\d{2}$/.test(incidentDate))
     throw new ValidationError("incident_date must be YYYY-MM-DD");
+  if (input.reported_at && !/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2})?$/.test(input.reported_at))
+    throw new ValidationError("reported_at must be YYYY-MM-DD or YYYY-MM-DDTHH:mm:ss");
   return { policyNo, garageId, claimType, incidentDate };
 }
 
 /**
- * File a claim (customer app and judges' POST /api/claims share this path).
+ * File a claim (customer app and the judges' POST /api/claims share this path).
+ *
+ * The policy row is locked FOR UPDATE for the whole transaction, so concurrent
+ * claims on the same policy serialize: the zero-dep remaining-benefit count and
+ * the duplicate check always see every claim committed before them. Claim,
+ * documents, estimate, audit history and outbox writes commit atomically.
  * Re-filing an existing claim_id is a no-op: no duplicate row, no new notifications.
- * Returns the Part C contract shape.
  */
 export async function fileClaim(input) {
   const { policyNo, garageId, claimType, incidentDate } = validateClaimInput(input);
 
-  const policy = await getPolicy(policyNo);
-  if (!policy) throw new ValidationError(`Unknown policy_no "${policyNo}"`, 404);
-  const garage = await getGarage(garageId);
-  if (!garage) throw new ValidationError(`Unknown garage_id "${garageId}"`, 404);
-
   if (input.claim_id) {
     const existing = await getClaim(input.claim_id);
-    if (existing) return claimContractResponse(existing, []);
+    if (existing) return contractFromStored(existing);
   }
 
   if (!CLAIM_TYPES.includes(claimType))
     throw new ValidationError(`claim_type must be one of ${CLAIM_TYPES.join(", ")}`);
 
-  const documents = Array.isArray(input.documents_submitted) ? input.documents_submitted : [];
+  const documents = [...new Set(Array.isArray(input.documents_submitted) ? input.documents_submitted : [])];
   const estimate = Array.isArray(input.estimate) ? input.estimate : [];
-
-  const context = { approvedClaimsThisPolicyYear: await approvedClaimsThisPolicyYear(policy, incidentDate) };
-  const triage = triageClaim(
-    {
-      ...input,
-      claim_type: claimType,
-      incident_date: incidentDate,
-      documents_submitted: documents,
-    },
-    context
-  );
-
-  const claimId = input.claim_id ?? (await nextClaimId());
-  const now = istNow();
-  const notifications = ["ACK"]; // ACK always first (B4)
+  for (const line of estimate) {
+    if (!line?.item || !line?.part_type || !Number.isFinite(Number(line.amount_inr)))
+      throw new ValidationError("each estimate line needs item, part_type and amount_inr");
+  }
 
   const client = await pool.connect();
   try {
     await client.query("begin");
 
+    const policy = (
+      await client.query("select * from policies where policy_no = $1 for update", [policyNo])
+    ).rows[0];
+    if (!policy) throw new ValidationError(`Unknown policy_no "${policyNo}"`, 404);
+    const garage = (await client.query("select * from garages where garage_id = $1", [garageId])).rows[0];
+    if (!garage) throw new ValidationError(`Unknown garage_id "${garageId}"`, 404);
+
+    const { rows: others } = await client.query(
+      `select claim_id, status, incident_date from claims
+       where policy_no = $1 and claim_id <> coalesce($2, '')`,
+      [policyNo, input.claim_id ?? null]
+    );
+    const approvedThisYear = approvedInYear(others, policy);
+
+    const triage = triageClaim({
+      policy,
+      garage,
+      otherClaimsOnPolicy: others,
+      approvedThisYear,
+      claim: {
+        claim_type: claimType,
+        incident_date: incidentDate,
+        reported_at: input.reported_at ?? istNow(),
+        declarations: input.declarations ?? {},
+        documents_submitted: documents,
+        estimate,
+      },
+    });
+
+    const claimId = input.claim_id ?? (await nextClaimId(client));
+    const now = istNow();
+
     await client.query(
       `insert into claims (claim_id, policy_no, claim_type, incident_date, reported_at,
            garage_id, description, declarations, status, status_updated_at,
-           estimated_payable_inr, flags, missing_documents, triage_rule, triage_reason, created_at)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+           estimated_payable_inr, flags, missing_documents, triage_rule, triage_reason,
+           payout_breakdown, approved_amount_inr, created_at)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
       [
         claimId,
         policyNo,
@@ -242,6 +292,8 @@ export async function fileClaim(input) {
         JSON.stringify(triage.missing_documents),
         triage.rule,
         triage.reason,
+        JSON.stringify(triage.breakdown),
+        triage.status === "FAST_TRACK_APPROVED" ? triage.estimated_payable_inr : null,
         now,
       ]
     );
@@ -253,7 +305,7 @@ export async function fileClaim(input) {
       await client.query(
         `insert into claim_estimate_lines (claim_id, line_no, item, part_type, amount_inr)
          values ($1,$2,$3,$4,$5)`,
-        [claimId, i + 1, line.item, line.part_type, line.amount_inr]
+        [claimId, i + 1, line.item, line.part_type, Math.round(Number(line.amount_inr))]
       );
     }
 
@@ -281,60 +333,143 @@ export async function fileClaim(input) {
         flags: triage.flags,
         missing_documents: triage.missing_documents,
         estimated_payable_inr: triage.estimated_payable_inr,
+        zero_dep_applied: triage.zero_dep_applied,
+        ncb_at_stake_inr: triage.ncb_at_stake_inr,
       },
     });
 
-    await addNotification(client, {
-      claimId,
-      recipient: "CUSTOMER",
-      template: "ACK",
-      message: `We've received your claim ${claimId}. We'll keep you updated here.`,
-      createdAt: now,
-    });
-
-    if (triage.status === "DOCS_PENDING" && triage.missing_documents.length > 0) {
-      notifications.push("DOCS_MISSING");
+    const notes = buildNotifications({ claimId, triage, garage, includeAck: true });
+    for (const n of notes) {
       await addNotification(client, {
         claimId,
-        recipient: "CUSTOMER",
-        template: "DOCS_MISSING",
-        message: `To move your claim forward, please share: ${triage.missing_documents.join(", ")}.`,
+        recipient: n.recipient,
+        template: n.template,
+        message: n.message,
         createdAt: now,
-        meta: { missing_documents: triage.missing_documents },
+        meta: n.meta,
       });
     }
 
     await client.query("commit");
+    return {
+      claim_id: claimId,
+      status: triage.status,
+      flags: triage.flags,
+      estimated_payable_inr: triage.estimated_payable_inr,
+      missing_documents: triage.missing_documents,
+      notifications: notificationTemplates(notes),
+    };
   } catch (err) {
     await client.query("rollback");
+    // Lost a race to the same explicit claim_id: treat as the documented no-op re-file.
+    if (err.code === "23505" && input.claim_id) {
+      const existing = await getClaim(input.claim_id);
+      if (existing) return contractFromStored(existing);
+    }
     throw err;
   } finally {
     client.release();
   }
-
-  return {
-    claim_id: claimId,
-    status: triage.status,
-    flags: triage.flags,
-    estimated_payable_inr: triage.estimated_payable_inr,
-    missing_documents: triage.missing_documents,
-    notifications,
-  };
 }
 
-/** Part C response shape, rebuilt from a stored row (used for idempotent re-files). */
-export function claimContractResponse(claimRow, notifications) {
-  return {
-    claim_id: claimRow.claim_id,
-    status: claimRow.status,
-    flags: claimRow.flags,
-    estimated_payable_inr: claimRow.estimated_payable_inr,
-    missing_documents: claimRow.missing_documents,
-    notifications,
-  };
+/**
+ * Re-run triage for an existing claim, inside a transaction that already holds
+ * the claim row. Locks the policy row so the zero-dep count can't race with a
+ * concurrent filing. Used when the customer completes documents (R3 → onward)
+ * and when they confirm the NCB advisory (R6 → onward).
+ */
+async function retriageLocked(client, claimRow, now, { skipNcbAdvisory = false } = {}) {
+  const policy = (
+    await client.query("select * from policies where policy_no = $1 for update", [claimRow.policy_no])
+  ).rows[0];
+  const garage = (await client.query("select * from garages where garage_id = $1", [claimRow.garage_id]))
+    .rows[0];
+  const { rows: others } = await client.query(
+    `select claim_id, status, incident_date from claims
+     where policy_no = $1 and claim_id <> $2`,
+    [claimRow.policy_no, claimRow.claim_id]
+  );
+  const docs = (await client.query("select doc_type from claim_documents where claim_id = $1", [
+    claimRow.claim_id,
+  ])).rows.map((r) => r.doc_type);
+  const estimate = (
+    await client.query(
+      `select item, part_type, amount_inr from claim_estimate_lines
+       where claim_id = $1 order by line_no`,
+      [claimRow.claim_id]
+    )
+  ).rows;
+
+  const triage = triageClaim({
+    policy,
+    garage,
+    otherClaimsOnPolicy: others,
+    approvedThisYear: approvedInYear(others, policy),
+    skipNcbAdvisory,
+    claim: {
+      claim_type: claimRow.claim_type,
+      incident_date: claimRow.incident_date,
+      reported_at: claimRow.reported_at,
+      declarations: claimRow.declarations,
+      documents_submitted: docs,
+      estimate,
+    },
+  });
+
+  await client.query(
+    `update claims set status = $2, status_updated_at = $3, flags = $4,
+        missing_documents = $5, estimated_payable_inr = $6, triage_rule = $7,
+        triage_reason = $8, payout_breakdown = $9,
+        approved_amount_inr = case when $2 = 'FAST_TRACK_APPROVED'
+                                   then coalesce(approved_amount_inr, $6)
+                                   else approved_amount_inr end
+     where claim_id = $1`,
+    [
+      claimRow.claim_id,
+      triage.status,
+      now,
+      JSON.stringify(triage.flags),
+      JSON.stringify(triage.missing_documents),
+      triage.estimated_payable_inr,
+      triage.rule,
+      triage.reason,
+      JSON.stringify(triage.breakdown),
+    ]
+  );
+
+  await addHistory(client, {
+    claimId: claimRow.claim_id,
+    occurredAt: now,
+    actor: "ENGINE",
+    action: "TRIAGE_DECISION",
+    fromStatus: claimRow.status,
+    toStatus: triage.status,
+    note: triage.reason,
+    details: {
+      rule: triage.rule,
+      flags: triage.flags,
+      estimated_payable_inr: triage.estimated_payable_inr,
+      retriage: true,
+    },
+  });
+
+  // No ACK on re-triage: the claim isn't new. Rejections stay silent (B4).
+  const notes = buildNotifications({ claimId: claimRow.claim_id, triage, garage, includeAck: false });
+  for (const n of notes) {
+    await addNotification(client, {
+      claimId: claimRow.claim_id,
+      recipient: n.recipient,
+      template: n.template,
+      message: n.message,
+      createdAt: now,
+      meta: n.meta,
+    });
+  }
+
+  return { status: triage.status, notifications: notificationTemplates(notes), triage };
 }
 
-/** Customer submits more documents; recompute the missing list (B1). */
+/** Customer submits more documents; recompute the missing list and re-triage when complete. */
 export async function submitDocuments(claimId, documents, note) {
   const claim = await getClaim(claimId);
   if (!claim) throw new ValidationError(`Unknown claim "${claimId}"`, 404);
@@ -345,6 +480,7 @@ export async function submitDocuments(claimId, documents, note) {
   const client = await pool.connect();
   try {
     await client.query("begin");
+
     const existing = new Set(
       (await client.query("select doc_type from claim_documents where claim_id = $1", [claimId])).rows.map(
         (r) => r.doc_type
@@ -373,8 +509,64 @@ export async function submitDocuments(claimId, documents, note) {
       note: note ?? `Customer submitted: ${added.length ? added.join(", ") : "(duplicates ignored)"}`,
       details: { submitted: added, missing_after: missing },
     });
+
+    // All documents in: the claim leaves R3 and triage runs again (R4–R8).
+    let retriage = null;
+    if (missing.length === 0 && claim.status === "DOCS_PENDING") {
+      retriage = await retriageLocked(client, claim, now);
+    }
+
     await client.query("commit");
-    return { added, missing_documents: missing };
+    return {
+      added,
+      missing_documents: missing,
+      status: retriage?.status ?? claim.status,
+      notifications: retriage?.notifications ?? [],
+    };
+  } catch (err) {
+    await client.query("rollback");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/** Customer answers the NCB advisory (R6): confirm and continue, or withdraw for ops to close. */
+export async function ncbDecision(claimId, confirm) {
+  const claim = await getClaim(claimId);
+  if (!claim) throw new ValidationError(`Unknown claim "${claimId}"`, 404);
+  if (typeof confirm !== "boolean") throw new ValidationError("confirm must be true or false");
+
+  const now = istNow();
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    await addHistory(client, {
+      claimId,
+      occurredAt: now,
+      actor: "CUSTOMER",
+      action: "NCB_DECISION",
+      fromStatus: claim.status,
+      toStatus: claim.status,
+      note: confirm
+        ? "Customer confirmed: proceed with the claim despite the NCB impact."
+        : "Customer withdrew the claim to keep the NCB discount.",
+      details: { confirm },
+    });
+
+    let result = null;
+    if (confirm && claim.status === "CUSTOMER_CONFIRMATION_PENDING") {
+      result = await retriageLocked(client, claim, now, { skipNcbAdvisory: true });
+    }
+
+    await client.query("commit");
+    return {
+      claim_id: claimId,
+      confirm,
+      recorded_at: now,
+      status: result?.status ?? claim.status,
+      notifications: result?.notifications ?? [],
+    };
   } catch (err) {
     await client.query("rollback");
     throw err;
@@ -430,4 +622,4 @@ export async function opsAddNote(claimId, note) {
   return { occurred_at: now };
 }
 
-export { ValidationError, ncbAtStake, policyActiveOn };
+export { ValidationError, ncbAtStake, policyActiveOn, labelDocuments };

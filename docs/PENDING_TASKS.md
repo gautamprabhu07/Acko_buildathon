@@ -1,39 +1,22 @@
 # Pending tasks — parallelize from here
 
-Foundation (this commit): monorepo, schema + migration, transactional seed reset,
-Express API with the judges' Part C endpoints wired, audit trail, notification outbox,
-B1 document check, tested (10/10) and working against Neon.
+Foundation + Level 2 backend (this commit): monorepo, schema + migration, transactional
+seed reset, Express API with the judges' Part C contract, full rules engine
+(payout, flags, R1–R8, outbox, SLA job on demand + hourly schedule), audit trail,
+concurrency-safe zero-dep accounting, tested and verified against practice_expected.json.
 
 ---
 
-## Track A — Level 2 rules engine (backend only, pure functions)
+## Track A — Level 2 rules engine: ✅ DONE (backend owned by the main worktree)
 
-> Highest risk, best started first. Plain code, no LLM. Everything lands in
-> `server/src/lib/rules/` and is verified with `python check_practice.py http://localhost:8000` (target 7/7).
+Implemented in `server/src/lib/rules/` (payout.js, flags.js, engine.js, documents.js,
+notifications.js) and `server/src/repo/sla.js`. Remaining nice-to-haves:
 
-- [ ] `payout.js`: M-2 (theft = IDV − 1,000), M-3 (₹1,000 deductible), M-4 (depreciation by
-      part type; metal by car age in completed months — helpers already in `lib/time.js`),
-      M-5 (zero-dep for first 2 approved claims per policy year; `approvedClaimsThisPolicyYear()`
-      already exists), IDV cap, round half-up once. Fill `payout.breakdown` for the customer view.
-- [ ] `flags.js`: B2 flags — EARLY_CLAIM (<15 days after start), LATE_INTIMATION (>7 days),
-      DUPLICATE_SUSPECTED (within 3 days, not REJECTED/AUTO_CLOSED), TOTAL_LOSS_CANDIDATE
-      (gross > 75% IDV, not theft), HIGH_VALUE (payout > ₹1,00,000), ZERO_DEP_EXHAUSTED,
-      POLICY_INACTIVE, EXCLUSION.
-- [ ] `triage`: R1–R8 first-match-wins in `engine.js`, store `rule` + human-readable
-      `reason` on the claim (ops must see *why*). R6 NCB advisory uses `ncbAtStake()`.
-- [ ] `notifications`: B4 — ACK always; DOCS_MISSING / APPROVED / NCB_ADVISORY to the
-      outbox; REJECT_RECOMMENDED sends nothing automatically.
-- [ ] `run-sla`: B5 — S1 reminder (≥72h since last reminder or status update, <3 reminders),
-      S2 auto-close (3 reminders + ≥15 days), S3 SLA breach (MANUAL/SENIOR_REVIEW > 48h).
-      Wire into `POST /api/admin/run-sla` + a schedule. Decide breach-once semantics and log it.
-- [ ] Unit tests for the cases the 7 practice claims don't cover: R1, EARLY_CLAIM,
-      DUPLICATE_SUSPECTED, TOTAL_LOSS_CANDIDATE, ZERO_DEP_EXHAUSTED, non-network garage (G-02),
-      flood claims, all SLA rules.
-- [ ] After docs-complete submission (customer posts missing docs), re-run triage so a
-      DOCS_PENDING claim can move to FAST_TRACK_APPROVED (R7) etc.
+- [ ] Recompute the payout when ops approves a 3rd zero-dep claim that was estimated
+      with the benefit still available (filing-time accounting is correct; approval-time
+      recheck would be belt-and-braces).
 
 ## Track B — customer app (:3000, `apps/customer`)
-
 - [ ] File a claim: policy number + reg no → claim type → incident date + description →
       garage (network badge, cashless hint) → documents checklist → estimate lines.
       Uses `POST /api/claims` (same endpoint as the judges' script).
@@ -58,7 +41,11 @@ B1 document check, tested (10/10) and working against Neon.
 
 ## Known decisions to revisit
 
-- Triage stub returns DOCS_PENDING/MANUAL_REVIEW only — replaced wholesale by Track A.
+- Triage stub replaced by the real engine; re-filing an existing claim_id remains a documented no-op.
 - Repeated `run-sla` breach semantics: alert once per claim per status period (assumption).
 - `EARLY_CLAIM` not set when incident precedes start_date (R1 covers it) — assumption.
 - Approved-claim policy-year placement uses the incident date — assumption.
+- HIGH_VALUE uses the final estimated payout, so it never fires on R1/R2-rejected claims —
+  "estimated payout" read as what the claim actually pays.
+- When ops approves a claim that was estimated with zero-dep still available, the estimate
+  is not recomputed at approval time (filing-time accounting only).

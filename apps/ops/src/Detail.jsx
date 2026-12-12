@@ -1,0 +1,376 @@
+import React, { useMemo, useState } from "react";
+import { api } from "./api.js";
+import { formatINR, formatDate, formatDateTime, ageLabel, slaState, SLA_LABEL, isOpen } from "./format.js";
+
+const STATUS_TONE = {
+  DOCS_PENDING: "st-open",
+  MANUAL_REVIEW: "st-progress",
+  SENIOR_REVIEW: "st-open",
+  CUSTOMER_CONFIRMATION_PENDING: "st-open",
+  REJECT_RECOMMENDED: "st-open",
+  FAST_TRACK_APPROVED: "st-good",
+  APPROVED: "st-good",
+  SETTLED: "st-good",
+  REJECTED: "st-bad",
+  AUTO_CLOSED: "st-closed",
+};
+
+const HOT_FLAGS = new Set(["POLICY_INACTIVE", "EXCLUSION", "TOTAL_LOSS_CANDIDATE"]);
+
+// Sensible next actions per current status (transitions the API accepts).
+const NEXT_ACTIONS = {
+  DOCS_PENDING: ["MANUAL_REVIEW", "AUTO_CLOSED"],
+  MANUAL_REVIEW: ["APPROVED", "FAST_TRACK_APPROVED", "SENIOR_REVIEW", "REJECT_RECOMMENDED", "CUSTOMER_CONFIRMATION_PENDING", "DOCS_PENDING"],
+  SENIOR_REVIEW: ["APPROVED", "REJECT_RECOMMENDED", "MANUAL_REVIEW", "CUSTOMER_CONFIRMATION_PENDING"],
+  CUSTOMER_CONFIRMATION_PENDING: ["MANUAL_REVIEW", "REJECT_RECOMMENDED"],
+  REJECT_RECOMMENDED: ["REJECTED", "MANUAL_REVIEW"],
+  REJECTED: [],
+  FAST_TRACK_APPROVED: ["SETTLED"],
+  APPROVED: ["SETTLED"],
+  SETTLED: [],
+  AUTO_CLOSED: ["MANUAL_REVIEW"],
+};
+
+function Card({ title, children, bodyClass = "" }) {
+  return (
+    <section className="card">
+      <h3>{title}</h3>
+      <div className={`body ${bodyClass}`}>{children}</div>
+    </section>
+  );
+}
+
+function KV({ rows }) {
+  return (
+    <dl className="kv">
+      {rows.map(([k, v]) => (
+        <div key={k}>
+          <dt>{k}</dt>
+          <dd>{v}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+function StatusPanel({ detail, onAct }) {
+  const [status, setStatus] = useState("");
+  const [note, setNote] = useState("");
+  const [amount, setAmount] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState(null);
+
+  const claim = detail;
+  const options = NEXT_ACTIONS[claim.status] ?? [];
+  const tri = claim.triage ?? {};
+  const approving = status === "APPROVED" || status === "FAST_TRACK_APPROVED";
+
+  const submitStatus = async () => {
+    if (!status) return;
+    setBusy(true);
+    setErr(null);
+    const body = { status, note: note.trim() || undefined };
+    if (approving) {
+      const amt = parseInt(amount, 10);
+      if (Number.isFinite(amt)) body.approved_amount_inr = amt;
+      else if ((tri.estimated_payable_inr ?? null) !== null) body.approved_amount_inr = tri.estimated_payable_inr;
+    }
+    const ok = await onAct(() => api.changeStatus(claim.claim_id, body), `${claim.claim_id} → ${status.replaceAll("_", " ")}`);
+    setBusy(false);
+    if (ok) {
+      setStatus("");
+      setNote("");
+      setAmount("");
+    } else {
+      setErr("The transition was rejected. Check the note/amount and the current status.");
+    }
+  };
+
+  const submitNote = async () => {
+    if (!note.trim()) return;
+    setBusy(true);
+    const ok = await onAct(() => api.addNote(claim.claim_id, note.trim()), "Note added to the timeline");
+    setBusy(false);
+    if (ok) setNote("");
+  };
+
+  return (
+    <div className="action-bar">
+      <div className="field">
+        <label>Change status</label>
+        <select value={status} onChange={(e) => setStatus(e.target.value)} disabled={busy}>
+          <option value="">{options.length ? "Choose next status…" : "No transition available"}</option>
+          {options.map((s) => (
+            <option key={s} value={s}>
+              {s.replaceAll("_", " ")}
+            </option>
+          ))}
+        </select>
+      </div>
+      {approving && (
+        <div className="field">
+          <label>Approved amount ₹</label>
+          <input
+            inputMode="numeric"
+            placeholder={tri.estimated_payable_inr != null ? String(tri.estimated_payable_inr) : "0"}
+            value={amount}
+            onChange={(e) => setAmount(e.target.value.replace(/[^0-9]/g, ""))}
+          />
+        </div>
+      )}
+      <div className="field">
+        <label>Note (audited)</label>
+        <input
+          type="text"
+          placeholder="Why? e.g. verified estimate with garage"
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && (status ? submitStatus() : submitNote())}
+        />
+      </div>
+      <button className="btn teal" onClick={submitStatus} disabled={busy || !status}>
+        Apply status
+      </button>
+      <button className="btn ghost" onClick={submitNote} disabled={busy || !note.trim()}>
+        Add note only
+      </button>
+      {err && <span className="field-error">{err}</span>}
+    </div>
+  );
+}
+
+export function Detail({ detail, error, selectedId, meta, onAct, onClear }) {
+  const docLabels = meta?.document_labels ?? {};
+
+  const history = useMemo(() => detail?.history ?? [], [detail]);
+  const notifications = detail?.notifications ?? [];
+
+  if (error) {
+    return (
+      <div className="detail-pane">
+        <div className="error-box">
+          <div>{error}</div>
+          <button className="btn" onClick={onClear}>
+            Back to queue
+          </button>
+        </div>
+      </div>
+    );
+  }
+  if (!selectedId) {
+    return (
+      <div className="detail-pane">
+        <div className="placeholder">
+          <div className="big">☰</div>
+          <div>Select a claim from the queue to open the review workspace.</div>
+          <div style={{ fontSize: 12 }}>Search, filter and sort on the left. The full claim record opens here.</div>
+        </div>
+      </div>
+    );
+  }
+  if (!detail) {
+    return (
+      <div className="detail-pane">
+        <div className="placeholder">Loading claim {selectedId}…</div>
+      </div>
+    );
+  }
+
+  const { policy, garage, estimate, triage } = detail;
+  const sla = slaState(detail);
+  // Ops detail returns `documents` as a flat submitted array; the required set
+  // comes from meta (B1 document table), missing from triage.
+  const submitted = Array.isArray(detail.documents) ? detail.documents : detail.documents?.submitted ?? [];
+  const required = meta?.required_documents?.[detail.claim_type] ?? [...new Set([...submitted, ...(triage?.missing_documents ?? [])])];
+  const missing = triage?.missing_documents ?? required.filter((d) => !submitted.includes(d));
+  const estTotal = (estimate ?? []).reduce((s, l) => s + (l.amount_inr ?? 0), 0);
+
+  return (
+    <div className="detail-pane">
+      <div className="detail-scroll">
+        <div className="detail-head">
+          <div className="grow">
+            <h2>
+              {detail.claim_id}{" "}
+              <span className={`status-badge ${STATUS_TONE[detail.status] ?? "st-closed"}`}>
+                {detail.status.replaceAll("_", " ")}
+              </span>
+            </h2>
+            <div className="meta">
+              {detail.claim_type} · incident {formatDate(detail.incident_date)} · reported{" "}
+              {formatDateTime(detail.reported_at)} ({ageLabel(detail.reported_at)} ago) ·{" "}
+              <span className={`sla-dot sla-${sla}`} /> {SLA_LABEL[sla]} · {detail.reminders_sent ?? 0} reminders
+            </div>
+          </div>
+          <button className="btn ghost" onClick={onClear}>
+            Close
+          </button>
+        </div>
+
+        <Card title={`Triage — routed by ${triage?.rule ?? "?"}`}>
+          <div className="triage-box">
+            <div className="rule">
+              {triage?.rule ? `Rule ${triage.rule}` : "Not triaged"}{" "}
+              {triage?.reason ? `— ${triage.reason}` : ""}
+            </div>
+            {(triage?.flags ?? []).length > 0 && (
+              <div style={{ marginTop: 6 }}>
+                {triage.flags.map((f) => (
+                  <div key={f.flag} className={`flag-line ${HOT_FLAGS.has(f.flag) ? "hot" : ""}`}>
+                    <span className="fname">{f.flag.replaceAll("_", " ")}</span>
+                    <span>{f.meaning ?? ""}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </Card>
+
+        <Card title="Payout">
+          <div className="payout-line">
+            <span className="amt">{formatINR(triage?.estimated_payable_inr)}</span>
+            <span>engine estimate</span>
+            {detail.approved_amount_inr != null && (
+              <>
+                <span className="amt" style={{ color: "var(--teal)" }}>
+                  {formatINR(detail.approved_amount_inr)}
+                </span>
+                <span>approved</span>
+              </>
+            )}
+          </div>
+        </Card>
+
+        <Card title="Documents">
+          <div className="doc-list">
+            {required.map((d) => {
+              const have = submitted.includes(d);
+              return (
+                <span key={d} className={`doc-tag ${have ? "have" : "missing"}`}>
+                  {have ? "✓ " : "✗ "}
+                  {docLabels[d] ?? d}
+                </span>
+              );
+            })}
+            {required.length === 0 && <span className="sub">No document requirements on record.</span>}
+          </div>
+          {missing.length > 0 && (
+            <div style={{ marginTop: 8, fontSize: 12.5, color: "var(--warn)" }}>
+              Waiting on {missing.length} document{missing.length > 1 ? "s" : ""}. The customer app shows
+              reminders; this claim auto-closes after 3 reminders and 15 days.
+            </div>
+          )}
+        </Card>
+
+        <Card title="Policy & vehicle">
+          <KV
+            rows={[
+              ["Policy", policy?.policy_no],
+              ["Holder", policy?.holder_first_name],
+              ["City", policy?.city],
+              ["Vehicle", policy ? `${policy.vehicle_make_model}` : "—"],
+              ["Reg no", policy?.vehicle_reg_no],
+              ["IDV", formatINR(policy?.idv_inr)],
+              ["Policy period", policy ? `${formatDate(policy.start_date)} → ${formatDate(policy.end_date)}` : "—"],
+              [
+                "Active on incident",
+                policy?.active_on_incident_date ? "Yes" : "NO — check M-7",
+              ],
+              ["Zero-dep add-on", policy?.zero_dep_addon ? "Yes" : "No"],
+              ["NCB %", policy?.ncb_percent ?? "—"],
+              ["First registered", policy?.first_registration_date ? formatDate(policy.first_registration_date) : "—"],
+            ]}
+          />
+        </Card>
+
+        <Card title="Garage & declarations">
+          <KV
+            rows={[
+              ["Garage", garage?.name],
+              ["City", garage?.city],
+              ["Network", garage?.network ? "Network (cashless)" : "Non-network (reimbursement)"],
+              ["Cause", detail.declarations?.cause ?? "—"],
+              ["Valid licence", detail.declarations?.driver_had_valid_licence ? "Yes" : "NO"],
+              ["Alcohol involved", detail.declarations?.alcohol_involved ? "YES" : "No"],
+              ["Commercial use", detail.declarations?.commercial_use ? "YES" : "No"],
+            ]}
+          />
+          {detail.description && (
+            <p style={{ margin: "8px 0 0", fontSize: 12.5, color: "var(--navy-soft)" }}>
+              “{detail.description}”
+            </p>
+          )}
+        </Card>
+
+        <Card title={`Estimate — ${formatINR(estTotal)} gross`} bodyClass="p0">
+          {(estimate ?? []).length === 0 ? (
+            <div className="body">No estimate lines on file.</div>
+          ) : (
+            <table className="est">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Item</th>
+                  <th>Part type</th>
+                  <th className="num">Amount ₹</th>
+                </tr>
+              </thead>
+              <tbody>
+                {estimate.map((l) => (
+                  <tr key={l.line_no}>
+                    <td>{l.line_no}</td>
+                    <td>{l.item}</td>
+                    <td>{l.part_type}</td>
+                    <td className="num">{(l.amount_inr ?? 0).toLocaleString("en-IN")}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </Card>
+
+        <Card title={`Audit history — ${history.length} entries`} bodyClass="p0">
+          {history.length === 0 ? (
+            <div className="body">No history yet.</div>
+          ) : (
+            <ul className="timeline">
+              {[...history].reverse().map((h, i) => (
+                <li key={i}>
+                  <span className="when">{formatDateTime(h.occurred_at)}</span>
+                  <span className={`actor actor-${h.actor}`}>{h.actor}</span>
+                  <span className="what">
+                    <strong>{h.action.replaceAll("_", " ")}</strong>
+                    {h.from_status && h.to_status
+                      ? ` — ${h.from_status.replaceAll("_", " ")} → ${h.to_status.replaceAll("_", " ")}`
+                      : h.to_status
+                        ? ` — → ${h.to_status.replaceAll("_", " ")}`
+                        : ""}
+                    {h.note ? <span className="note"> · {h.note}</span> : ""}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Card>
+
+        <Card title={`Customer notifications — ${notifications.length}`} bodyClass="p0">
+          {notifications.length === 0 ? (
+            <div className="body">Nothing sent yet.</div>
+          ) : (
+            <ul className="timeline">
+              {notifications.map((n) => (
+                <li key={n.id}>
+                  <span className="when">{formatDateTime(n.created_at)}</span>
+                  <span className="actor actor-SYSTEM">{n.template}</span>
+                  <span className="what">{n.message}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Card>
+      </div>
+
+      <StatusPanel detail={detail} onAct={onAct} />
+    </div>
+  );
+}

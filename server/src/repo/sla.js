@@ -53,12 +53,15 @@ async function processCandidateOnce(claimId, now) {
 
     let action = null;
     if (claim?.status === "DOCS_PENDING") {
-      if (claim.reminders_sent >= 3) {
+      // V2: officer-requested documents are reminded about but never auto-close.
+      const { rowCount: requested } = await client.query(
+        "select 1 from document_requests where claim_id = $1 and status = 'OPEN'", [claimId]);
+      if (claim.reminders_sent >= 3 && !requested) {
         // S2: at least 15 days since status_updated_at
         if (daysBetween(claim.status_updated_at, now) >= 15) {
           action = await autoClose(client, claim, now);
         }
-      } else {
+      } else if (claim.reminders_sent < 3) {
         // S1: at least 72h since the last reminder, or since status_updated_at
         const since = claim.last_reminder_at ?? claim.status_updated_at;
         if (hoursBetween(since, now) >= 72) {

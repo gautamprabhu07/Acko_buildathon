@@ -1,4 +1,4 @@
-import { pool, query, retryOnDeadlock, WRITE_LOCK_KEY } from "../db.js";
+import { pool, query, retryOnDeadlock, runWriteTransaction, WRITE_LOCK_KEY } from "../db.js";
 import { istNow } from "../lib/time.js";
 import { missingDocuments, labelDocuments } from "../lib/rules/documents.js";
 import {
@@ -50,7 +50,7 @@ const CLAIM_SELECT = `
          g.name as garage_name, g.city as garage_city, g.network as garage_network
   from claims c
   join policies p on p.policy_no = c.policy_no
-  join garages g on g.garage_id = c.garage_id`;
+  left join garages g on g.garage_id = c.garage_id`;
 
 /** Assemble one claim with its child rows and customer/ops views. */
 export async function getClaimBundle(claimId) {
@@ -183,7 +183,7 @@ async function contractFromStored(row) {
   };
 }
 
-function approvedInYear(others, policy) {
+export function approvedInYear(others, policy) {
   return others.filter(
     (o) =>
       APPROVED_STATUSES.includes(o.status) &&
@@ -610,12 +610,14 @@ async function opsChangeStatusOnce(claimId, status, note, approvedAmountInr, ove
   if (!STATUSES.includes(status))
     throw new ValidationError(`status must be one of: ${STATUSES.join(", ")}`);
 
-  const now = istNow();
-  const client = await pool.connect();
-  try {
-    await client.query("begin");
-    await client.query("select pg_advisory_xact_lock($1)", [WRITE_LOCK_KEY]);
+  return runWriteTransaction((client) =>
+    changeStatusLocked(client, claimId, status, note, approvedAmountInr, overrideWithdrawal)
+  );
+}
 
+/** Status change inside a transaction that already holds the write lock. */
+export async function changeStatusLocked(client, claimId, status, note, approvedAmountInr, overrideWithdrawal) {
+    const now = istNow();
     // Serialize on the claim, then on the policy, so two simultaneous approvals
     // on one policy can't both see the same approved-claim count.
     const locked = (
@@ -728,19 +730,12 @@ async function opsChangeStatusOnce(claimId, status, note, approvedAmountInr, ove
         ...(payoutAdjustment ?? {}),
       },
     });
-    await client.query("commit");
     return {
       from: locked.status,
       to: status,
       status_updated_at: now,
       ...(payoutAdjustment ? { payout_recomputed: payoutAdjustment } : {}),
     };
-  } catch (err) {
-    await client.query("rollback");
-    throw err;
-  } finally {
-    client.release();
-  }
 }
 
 /** Ops adds a note without a status change. */

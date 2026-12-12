@@ -6,3 +6,17 @@
 # Dependencies
 node_modules/
 .neon
+
+# Build output
+dist/
+
+# Local test runs and scratch output
+test-output.txt
+*.log
+
+# Raw browser automation logs (screenshots kept as verification evidence)
+.playwright-cli/
+
+# OS cruft
+Thumbs.db
+.DS_Store

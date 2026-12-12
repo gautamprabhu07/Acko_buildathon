@@ -1,4 +1,4 @@
-import { pool, query } from "../db.js";
+import { pool, query, retryOnDeadlock, WRITE_LOCK_KEY } from "../db.js";
 import { istNow, hoursBetween, daysBetween } from "../lib/time.js";
 import { labelDocuments } from "../lib/rules/documents.js";
 import { addHistory, addNotification } from "./claims.js";
@@ -32,9 +32,16 @@ export async function runSlaJob(now) {
 }
 
 async function processCandidate(claimId, now) {
+  // Each attempt is a self-contained transaction, so a deadlock (40P01)
+  // discards it cleanly and the whole claim is simply retried.
+  return retryOnDeadlock(() => processCandidateOnce(claimId, now));
+}
+
+async function processCandidateOnce(claimId, now) {
   const client = await pool.connect();
   try {
     await client.query("begin");
+    await client.query("select pg_advisory_xact_lock($1)", [WRITE_LOCK_KEY]);
 
     // Re-read under lock: ops may have changed the claim since we listed it.
     const { rows } = await client.query(

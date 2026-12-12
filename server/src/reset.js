@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { pool } from "./db.js";
+import { runWriteTransaction } from "./db.js";
 import { missingDocuments } from "./lib/rules/documents.js";
 
 const DATA_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "data");
@@ -25,10 +25,7 @@ export function loadKitData() {
  */
 export async function resetToSeed() {
   const { policies, garages, seedClaims } = loadKitData();
-  const client = await pool.connect();
-  try {
-    await client.query("begin");
-
+  return runWriteTransaction(async (client) => {
     await client.query(
       `truncate table claim_history, notifications, claim_documents, claim_estimate_lines,
                   claims, policies, garages restart identity cascade`
@@ -116,12 +113,6 @@ export async function resetToSeed() {
 
     // Outbox intentionally left empty: reset must clear it.
 
-    await client.query("commit");
     return { policies: policies.length, garages: garages.length, claims: seedClaims.length };
-  } catch (err) {
-    await client.query("rollback");
-    throw err;
-  } finally {
-    client.release();
-  }
+  });
 }

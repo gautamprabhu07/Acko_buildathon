@@ -1,4 +1,4 @@
-import { pool, query } from "../db.js";
+import { pool, query, retryOnDeadlock, WRITE_LOCK_KEY } from "../db.js";
 import { istNow } from "../lib/time.js";
 import { missingDocuments, labelDocuments } from "../lib/rules/documents.js";
 import {
@@ -218,6 +218,10 @@ function validateClaimInput(input) {
  * Re-filing an existing claim_id is a no-op: no duplicate row, no new notifications.
  */
 export async function fileClaim(input) {
+  return retryOnDeadlock(() => fileClaimOnce(input));
+}
+
+async function fileClaimOnce(input) {
   const { policyNo, garageId, claimType, incidentDate } = validateClaimInput(input);
 
   if (input.claim_id) {
@@ -238,6 +242,7 @@ export async function fileClaim(input) {
   const client = await pool.connect();
   try {
     await client.query("begin");
+    await client.query("select pg_advisory_xact_lock($1)", [WRITE_LOCK_KEY]);
 
     const policy = (
       await client.query("select * from policies where policy_no = $1 for update", [policyNo])
@@ -472,6 +477,10 @@ async function retriageLocked(client, claimRow, now, { skipNcbAdvisory = false }
 
 /** Customer submits more documents; recompute the missing list and re-triage when complete. */
 export async function submitDocuments(claimId, documents, note) {
+  return retryOnDeadlock(() => submitDocumentsOnce(claimId, documents, note));
+}
+
+async function submitDocumentsOnce(claimId, documents, note) {
   const claim = await getClaim(claimId);
   if (!claim) throw new ValidationError(`Unknown claim "${claimId}"`, 404);
   const docs = Array.isArray(documents) ? documents : [];
@@ -481,6 +490,7 @@ export async function submitDocuments(claimId, documents, note) {
   const client = await pool.connect();
   try {
     await client.query("begin");
+    await client.query("select pg_advisory_xact_lock($1)", [WRITE_LOCK_KEY]);
 
     const existing = new Set(
       (await client.query("select doc_type from claim_documents where claim_id = $1", [claimId])).rows.map(
@@ -534,6 +544,10 @@ export async function submitDocuments(claimId, documents, note) {
 
 /** Customer answers the NCB advisory (R6): confirm and continue, or withdraw for ops to close. */
 export async function ncbDecision(claimId, confirm) {
+  return retryOnDeadlock(() => ncbDecisionOnce(claimId, confirm));
+}
+
+async function ncbDecisionOnce(claimId, confirm) {
   const claim = await getClaim(claimId);
   if (!claim) throw new ValidationError(`Unknown claim "${claimId}"`, 404);
   if (typeof confirm !== "boolean") throw new ValidationError("confirm must be true or false");
@@ -542,6 +556,7 @@ export async function ncbDecision(claimId, confirm) {
   const client = await pool.connect();
   try {
     await client.query("begin");
+    await client.query("select pg_advisory_xact_lock($1)", [WRITE_LOCK_KEY]);
     await addHistory(client, {
       claimId,
       occurredAt: now,
@@ -584,6 +599,10 @@ export async function ncbDecision(claimId, confirm) {
  * so concurrent approvals can't share it either.
  */
 export async function opsChangeStatus(claimId, status, note, approvedAmountInr) {
+  return retryOnDeadlock(() => opsChangeStatusOnce(claimId, status, note, approvedAmountInr));
+}
+
+async function opsChangeStatusOnce(claimId, status, note, approvedAmountInr) {
   const claim = await getClaim(claimId);
   if (!claim) throw new ValidationError(`Unknown claim "${claimId}"`, 404);
   if (!STATUSES.includes(status))
@@ -593,6 +612,7 @@ export async function opsChangeStatus(claimId, status, note, approvedAmountInr) 
   const client = await pool.connect();
   try {
     await client.query("begin");
+    await client.query("select pg_advisory_xact_lock($1)", [WRITE_LOCK_KEY]);
 
     // Serialize on the claim, then on the policy, so two simultaneous approvals
     // on one policy can't both see the same approved-claim count.

@@ -50,8 +50,12 @@ including the judges' mandatory Part C contract (`POST /api/admin/reset`,
 
 ## Status
 
-- [ ] Level 1 — foundation done (schema, reset, API, audit, outbox, tests 10/10); UI next
-- [ ] Level 2 — rules engine pending (`python check_practice.py http://localhost:8000` → 0/7 so far)
-- [ ] Level 3 — not started (awaiting PO go-ahead)
+- [x] Level 1 — shipped: customer app (guided filing, claim tracking), ops app
+  (queue, review, actions), backend, Neon Postgres, transactional reset
+- [x] Level 2 — shipped: payout calculator, B2 flags, R1–R8 triage, notification
+  outbox, SLA job. `python check_practice.py http://localhost:8000` → **7/7**;
+  52/52 backend tests. Both production builds verified.
+- [ ] Level 3 — PO has approved options 3A and 3B; implementation not started.
 
+Deliverables: [PRODUCT_NOTE.md](PRODUCT_NOTE.md) · [DECISION_LOG.md](DECISION_LOG.md)
 Pending work and its parallel tracks: [docs/PENDING_TASKS.md](docs/PENDING_TASKS.md)

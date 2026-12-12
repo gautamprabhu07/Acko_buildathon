@@ -19,7 +19,7 @@ const DECISION_META = {
 };
 
 /** Only **bold** is interpreted; everything else stays plain text. */
-const rich = (text) => text.split("**").map((part, i) => (i % 2 ? <strong key={i}>{part}</strong> : part));
+const rich = (text) => text.replace(/^#{1,6}\s+/gm, "").replaceAll("`", "").split("**").map((part, i) => (i % 2 ? <strong key={i}>{part}</strong> : part));
 
 function ToolTrace({ calls }) {
   if (!calls?.length) return null;

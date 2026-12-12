@@ -185,12 +185,12 @@ export function Payout({ claim }) {
   const steps = theft
     ? [
         ["Insured declared value (IDV)", formatINR(b.idv_inr)],
-        ["Deductible", `− ${formatINR(b.deductible_inr)}`],
+        ["Deductible (customer bears)", `− ${formatINR(b.deductible_inr)}`],
       ]
     : [
-        ["Gross repair estimate", formatINR(b.gross_estimate_inr)],
-        ["Depreciation", `− ${formatINR(b.total_depreciation_inr)}`],
-        ["Deductible", `− ${formatINR(b.deductible_inr)}`],
+        ["Garage gross estimate", formatINR(b.gross_estimate_inr)],
+        ["Depreciation (customer bears)", `− ${formatINR(b.total_depreciation_inr)}`],
+        ["Deductible (customer bears)", `− ${formatINR(b.deductible_inr)}`],
         ["IDV cap", b.capped_by_idv ? `Applied: limited to ${formatINR(b.idv_inr)}` : `Not reached (${formatINR(b.idv_inr)})`],
       ];
   return (
@@ -202,13 +202,13 @@ export function Payout({ claim }) {
         </div>
       ))}
       <div className="wf-row wf-total">
-        <span>Estimated payable</span>
+        <span>Insurer payable (estimate)</span>
         <b>{formatINR(b.estimated_payable_inr)}</b>
       </div>
       <p className="hint">
         {theft
           ? "Theft is paid on IDV less the deductible."
-          : `The difference between the garage estimate and the payable amount is the steps above.${b.zero_dep_applied ? " Zero-depreciation add-on applied." : ""}${b.car_age_months != null ? ` Car age ${b.car_age_months} months.` : ""}`}
+          : `The difference between the garage estimate and the payable amount is the deductions above; the customer bears them.${b.zero_dep_applied ? " Zero-depreciation add-on applied." : ""}${b.car_age_months != null ? ` Car age ${b.car_age_months} months.` : ""}`}
         {b.note ? ` ${b.note}` : ""}
       </p>
     </div>

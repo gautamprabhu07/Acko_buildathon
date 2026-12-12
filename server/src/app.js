@@ -21,6 +21,7 @@ import {
 } from "./repo/claims.js";
 import { resetToSeed } from "./reset.js";
 import { runSlaJob } from "./repo/sla.js";
+import { aiRouter } from "./ai/routes.js";
 import { query } from "./db.js";
 import { istNow } from "./lib/time.js";
 
@@ -460,6 +461,10 @@ app.get("/api/ops/notifications", async (req, res) => {
   );
   res.json({ notifications: rows });
 });
+
+// ---------------------------------------------------------------- Level 3 agents (owned by the AI track; registered by S1's app.js)
+
+app.use("/api/ai", aiRouter);
 
 // ---------------------------------------------------------------- errors
 

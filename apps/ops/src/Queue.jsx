@@ -8,26 +8,20 @@ import {
   SLA_LABEL,
   urgencyScore,
   formatDate,
+  STATUS_TONE,
+  STAGES,
+  stageOf,
+  nextOwner,
+  words,
+  isOpen,
 } from "./format.js";
-
-const STATUS_TONE = {
-  DOCS_PENDING: "st-open",
-  MANUAL_REVIEW: "st-progress",
-  SENIOR_REVIEW: "st-open",
-  CUSTOMER_CONFIRMATION_PENDING: "st-open",
-  REJECT_RECOMMENDED: "st-open",
-  FAST_TRACK_APPROVED: "st-good",
-  APPROVED: "st-good",
-  SETTLED: "st-good",
-  REJECTED: "st-bad",
-  AUTO_CLOSED: "st-closed",
-};
 
 const HOT_FLAGS = new Set(["POLICY_INACTIVE", "EXCLUSION", "TOTAL_LOSS_CANDIDATE"]);
 
 // Chart colour per status family (compact, consistent with badges)
 const STATUS_BAR_COLOR = {
   DOCS_PENDING: "#d99a1b",
+  GARAGE_ASSESSMENT_PENDING: "#e6bd63",
   MANUAL_REVIEW: "#0e7268",
   SENIOR_REVIEW: "#24425a",
   CUSTOMER_CONFIRMATION_PENDING: "#7d9aa8",
@@ -43,22 +37,13 @@ const SORTS = [
   ["urgency", "Urgency (ranked, reasons shown)"],
   ["status_updated_at", "Last update"],
   ["reported_at", "Reported date"],
+  ["incident_date", "Incident date"],
   ["estimated_payable_inr", "Payout"],
   ["claim_id", "Claim ID"],
 ];
 
 const URGENCY_EXPLAIN =
   "Ranking: 1pt per 24h in current status + 3 for a B5 SLA breach + 1 when due soon + 1 per flag + 2 when documents are missing + 1 for high value. Hover a row to see its reasons.";
-
-function Metric({ value, label, hint, tone }) {
-  return (
-    <div className={`metric ${tone ?? ""}`}>
-      <div className="m-value">{value}</div>
-      <div className="m-label">{label}</div>
-      {hint && <div className="m-hint">{hint}</div>}
-    </div>
-  );
-}
 
 /** Compact single-bar status distribution — real counts from the queue. */
 function StatusDistribution({ claims }) {
@@ -93,12 +78,12 @@ function StatusDistribution({ claims }) {
   );
 }
 
-export function Queue({ claims, metrics, meta, loadError, selectedId, activeClaimId, onOpen, onQueryChange, onRetry, overview }) {
+export function Queue({ claims, meta, loadError, activeClaimId, onOpen, onRetry, overview }) {
   const [q, setQ] = useState("");
   const [status, setStatus] = useState("");
   const [claimType, setClaimType] = useState("");
   const [flag, setFlag] = useState("");
-  const [docsMissing, setDocsMissing] = useState(false);
+  const [stage, setStage] = useState("");
   const [openOnly, setOpenOnly] = useState(true);
   const [sort, setSort] = useState("urgency");
   const [order, setOrder] = useState("desc");
@@ -106,177 +91,134 @@ export function Queue({ claims, metrics, meta, loadError, selectedId, activeClai
   const statuses = meta?.statuses ?? [];
   const claimTypes = meta?.claim_types ?? [];
   const flagMeanings = meta?.flag_meanings ?? {};
-  const flagNames = Object.keys(flagMeanings);
+  const flagNames = useMemo(() => [...new Set((claims ?? []).flatMap((c) => c.flags ?? []))].sort(), [claims]);
 
-  const query = useMemo(
-    () => ({
-      q: q.trim() || undefined,
-      status: status || undefined,
-      claim_type: claimType || undefined,
-      flag: flag || undefined,
-      docs_missing: docsMissing ? "true" : undefined,
-      sort: sort === "urgency" ? "status_updated_at" : sort,
-      order,
-    }),
-    [q, status, claimType, flag, docsMissing, sort, order]
-  );
+  const counts = useMemo(() => {
+    const m = {};
+    for (const c of claims ?? []) m[stageOf(c)] = (m[stageOf(c)] ?? 0) + 1;
+    return m;
+  }, [claims]);
+  const breaches = (claims ?? []).filter((c) => slaState(c) === "breach").length;
 
-  // debounce server queries — App refetches the filtered list against /api/ops/claims
+  // Press "/" to search.
   useEffect(() => {
-    const t = setTimeout(() => onQueryChange(query), 250);
-    return () => clearTimeout(t);
-  }, [query, onQueryChange]);
+    const onKey = (e) => {
+      if (e.key !== "/" || ["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName)) return;
+      e.preventDefault();
+      document.querySelector("[data-search]")?.focus();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   const rows = useMemo(() => {
     if (!claims) return null;
-    let r = [...claims];
-    if (openOnly) r = r.filter((c) => slaState(c) !== "closed");
-    if (sort === "urgency") {
-      r.sort((a, b) => urgencyScore(b).score - urgencyScore(a).score);
-      if (order === "asc") r.reverse();
-    }
+    const needle = q.trim().toLowerCase();
+    const r = claims.filter(
+      (c) =>
+        (!needle || [c.claim_id, c.holder_first_name, c.vehicle_reg_no, c.policy_no, c.garage?.name].some((v) => v?.toLowerCase().includes(needle))) &&
+        (!status || c.status === status) &&
+        (!claimType || c.claim_type === claimType) &&
+        (!flag || (c.flags ?? []).includes(flag)) &&
+        (!stage || stageOf(c) === stage) &&
+        (!openOnly || stage === "decided" || status || isOpen(c.status))
+    );
+    const key =
+      sort === "urgency" ? (c) => urgencyScore(c).score
+      : sort === "status_updated_at" ? (c) => c.updated_at
+      : (c) => c[sort] ?? (sort === "estimated_payable_inr" ? -1 : "");
+    r.sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : a.claim_id.localeCompare(b.claim_id)));
+    if (order === "desc") r.reverse();
     return r;
-  }, [claims, openOnly, sort, order]);
+  }, [claims, q, status, claimType, flag, stage, openOnly, sort, order]);
 
-  const hasFilters = q || status || claimType || flag || docsMissing;
+  const hasFilters = q || status || claimType || flag || stage;
+  const clear = () => {
+    setQ("");
+    setStatus("");
+    setClaimType("");
+    setFlag("");
+    setStage("");
+  };
 
   return (
-    <main className={`queue-pane ${overview ? "overview" : ""}`}>
-      {metrics && (
-        <div className="metrics" title="Counts cover the whole queue; SLA states follow the B5 job rules">
-          <Metric value={metrics.open} label="Open claims" hint={`of ${metrics.total} total`} />
-          <Metric
-            value={metrics.breach}
-            label="B5 breaches"
-            tone={metrics.breach ? "tone-danger" : ""}
-            hint={metrics.warn ? `+${metrics.warn} due within 12h` : "none due soon"}
-          />
-          <Metric value={metrics.docsPending} label="Awaiting docs" hint="open · documents missing" />
-          <Metric
-            value={metrics.approvedToday}
-            label="In approved states"
-            tone="tone-teal"
-            hint="approved / fast-tracked now"
-          />
-          <Metric
-            value={formatINR(metrics.payable)}
-            label="Est. payable · all claims"
-            hint="engine estimates, queue-wide"
-          />
-        </div>
+    <main className={`queue-pane ${overview ? "overview" : "compact"}`}>
+      {claims && (
+        <nav className="stages" aria-label="Claim lifecycle">
+          {STAGES.filter(([k]) => k !== "customer" || counts[k]).map(([k, label]) => (
+            <button key={k} className={`stage ${stage === k ? "active" : ""}`} aria-pressed={stage === k} onClick={() => setStage(stage === k ? "" : k)}>
+              <b>{counts[k] ?? 0}</b>
+              <span>{label}</span>
+            </button>
+          ))}
+        </nav>
       )}
 
       {overview && claims && claims.length > 0 && <StatusDistribution claims={claims} />}
 
       <div className="toolbar">
-        <input
-          type="search"
-          placeholder="Search claim ID, reg no, holder, description…  (press /)"
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-          onKeyDown={(e) => e.key === "Escape" && setQ("")}
-          aria-label="Search claims"
-          data-search
-        />
+        <input type="search" placeholder="Search claim, holder, reg no, garage  (/)" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search claims" data-search />
         <select value={status} onChange={(e) => setStatus(e.target.value)} aria-label="Status filter">
           <option value="">All statuses</option>
           {statuses.map((s) => (
-            <option key={s} value={s}>
-              {s.replaceAll("_", " ")}
-            </option>
+            <option key={s} value={s}>{words(s)}</option>
           ))}
         </select>
         <select value={claimType} onChange={(e) => setClaimType(e.target.value)} aria-label="Claim type filter">
           <option value="">All types</option>
           {claimTypes.map((t) => (
-            <option key={t} value={t}>
-              {t}
-            </option>
+            <option key={t} value={t}>{t}</option>
+          ))}
+        </select>
+        <select value={flag} onChange={(e) => setFlag(e.target.value)} aria-label="Flag filter">
+          <option value="">All flags</option>
+          {flagNames.map((f) => (
+            <option key={f} value={f}>{words(f)}</option>
           ))}
         </select>
         <select value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Sort" title={URGENCY_EXPLAIN}>
           {SORTS.map(([v, l]) => (
-            <option key={v} value={v}>
-              Sort: {l}
-            </option>
+            <option key={v} value={v}>Sort: {l}</option>
           ))}
         </select>
         <button className="btn ghost" onClick={() => setOrder(order === "desc" ? "asc" : "desc")}>
           {order === "desc" ? "↓ desc" : "↑ asc"}
         </button>
-        <label style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 12 }}>
+        <label className="check">
           <input type="checkbox" checked={openOnly} onChange={(e) => setOpenOnly(e.target.checked)} />
           Open only
         </label>
-        <span className="count">{rows ? `${rows.length} shown` : "…"}</span>
-      </div>
-
-      <div className="filter-row">
-        <div className="chips">
-          <span className="lbl">Flag</span>
-          {flagNames.map((f) => (
-            <button
-              key={f}
-              className={`chip ${flag === f ? "active" : ""}`}
-              onClick={() => setFlag(flag === f ? "" : f)}
-              title={flagMeanings[f]}
-            >
-              {f.replaceAll("_", " ")}
-            </button>
-          ))}
-          <button
-            className={`chip ${docsMissing ? "active" : ""}`}
-            onClick={() => setDocsMissing(!docsMissing)}
-          >
-            Docs missing
-          </button>
-          {hasFilters && (
-            <button
-              className="chip clear"
-              onClick={() => {
-                setQ("");
-                setStatus("");
-                setClaimType("");
-                setFlag("");
-                setDocsMissing(false);
-              }}
-            >
-              Clear all
-            </button>
-          )}
-        </div>
+        {hasFilters && (
+          <button className="chip clear" onClick={clear}>Clear filters</button>
+        )}
+        <span className="count">
+          {rows ? `${rows.length} shown` : "…"}
+          {breaches > 0 && <b className="breach-count"> · {breaches} B5 breach{breaches > 1 ? "es" : ""}</b>}
+        </span>
       </div>
 
       {loadError && (
         <div className="error-box">
           <div>{loadError}</div>
-          <button className="btn" onClick={onRetry}>
-            Retry
-          </button>
+          <button className="btn" onClick={onRetry}>Retry</button>
         </div>
       )}
-
       {!loadError && !rows && <div className="empty">Loading queue…</div>}
+      {rows && rows.length === 0 && <div className="empty">No claims match these filters.</div>}
 
-      {!loadError && rows && rows.length === 0 && (
-        <div className="empty">No claims match these filters.</div>
-      )}
-
-      {!loadError && rows && rows.length > 0 && (
+      {rows && rows.length > 0 && (
         <div className="table-wrap">
           <table className="claims">
             <thead>
               <tr>
                 <th>Claim</th>
                 <th>Status</th>
-                <th title="Derived from the B5 job rules: 72h reminder clock, 15-day auto-close, 48h review limit">SLA (B5)</th>
-                <th>Age</th>
-                <th>Flags</th>
-                <th>Documents</th>
-                <th className="num" title="Engine estimate. “Pending” = not yet computed; ₹0 = computed and zero">
-                  Payout ₹
-                </th>
-                <th>Garage</th>
+                <th>Next step</th>
+                <th className="wide-only" title="B5 job rules: 72h reminders, 15-day auto-close, 48h review limit">SLA (B5)</th>
+                <th className="wide-only">Flags</th>
+                <th className="wide-only">Documents</th>
+                <th className="num money" title="Engine estimate">Payable</th>
+                <th className="wide-only">Garage</th>
               </tr>
             </thead>
             <tbody>
@@ -284,66 +226,59 @@ export function Queue({ claims, metrics, meta, loadError, selectedId, activeClai
                 const sla = slaState(c);
                 const missing = c.missing_documents ?? [];
                 const flags = c.flags ?? [];
-                const closed = sla === "closed";
                 const urgency = sort === "urgency" ? urgencyScore(c) : null;
                 const payout = payoutCell(c.estimated_payable_inr);
-                // Highlight only the claim whose detail is actually loaded.
                 const active = activeClaimId === c.claim_id;
                 return (
                   <tr
                     key={c.claim_id}
-                    className={`${active ? "selected" : ""} ${closed ? "closed" : ""}`}
+                    className={`${active ? "selected" : ""} ${sla === "closed" ? "closed" : ""}`}
                     onClick={() => onOpen(c.claim_id)}
-                    title={urgency && urgency.reasons.length ? `Why this rank: ${urgency.reasons.join(" · ")}` : undefined}
+                    title={urgency?.reasons.length ? `Why this rank: ${urgency.reasons.join(" · ")}` : undefined}
                   >
                     <td>
-                      <span className="claim-id">{c.claim_id}</span>
-                      {urgency && (
-                        <span className="rank-badge" title={URGENCY_EXPLAIN}>
-                          #{urgency.score.toFixed(1)}
-                        </span>
-                      )}
-                      <span className="sub">
-                        {c.holder_first_name} · {c.vehicle_reg_no} · {c.claim_type}
-                      </span>
+                      <button className="claim-id" onClick={(e) => { e.stopPropagation(); onOpen(c.claim_id); }} aria-current={active || undefined}>
+                        {c.claim_id}
+                      </button>
+                      <span className="sub">{c.holder_first_name} · {c.vehicle_reg_no} · {c.claim_type}</span>
                     </td>
                     <td>
-                      <span className={`status-badge ${STATUS_TONE[c.status] ?? "st-closed"}`}>
-                        {c.status.replaceAll("_", " ")}
-                      </span>
-                      <span className="sub">{formatDate(c.incident_date)} incident</span>
+                      <span className={`status-badge ${STATUS_TONE[c.status] ?? "st-closed"}`}>{words(c.status)}</span>
+                      <span className="sub">{formatDate(c.incident_date)}</span>
                     </td>
-                    <td>
-                      <span className={`sla-dot sla-${sla}`} title={slaReason(c)} />
+                    <td className="wrap next">
+                      {nextOwner(c)}
+                      {c.document_request_status === "OPEN" && <span className="sub docs-miss">Documents requested</span>}
+                      {sla === "breach" && <span className="sub breach-count">B5 breach</span>}
+                    </td>
+                    <td className="wide-only">
+                      <span className={`sla-dot sla-${sla}`} />
                       {SLA_LABEL[sla]}
-                      <span className="sub" title={slaReason(c)}>{slaReason(c)}</span>
+                      <span className="sub clip" title={slaReason(c)}>{slaReason(c)}</span>
                     </td>
-                    <td>{ageLabel(c.reported_at)}</td>
-                    <td>
+                    <td className="wide-only">
                       {flags.length === 0
                         ? "—"
                         : flags.map((f) => (
                             <span key={f} className={`flag-pill ${HOT_FLAGS.has(f) ? "hot" : ""}`} title={flagMeanings[f] ?? f}>
-                              {f.replaceAll("_", " ")}
+                              {words(f)}
                             </span>
                           ))}
                     </td>
-                    <td>
-                      {missing.length === 0 ? (
-                        <span className="docs-ok">Complete</span>
-                      ) : (
-                        <span className="docs-miss">{missing.length} missing</span>
-                      )}
+                    <td className="wide-only">
+                      {missing.length === 0 ? <span className="docs-ok">Complete</span> : <span className="docs-miss">{missing.length} missing</span>}
                     </td>
-                    <td className="num">
-                      {payout ?? <span className="payout-pending">Pending</span>}
-                      {c.approved_amount_inr != null && (
-                        <span className="sub">app. {formatINR(c.approved_amount_inr)}</span>
-                      )}
+                    <td className="num money">
+                      {payout ?? <span className="payout-pending">Not calculated</span>}
+                      {c.approved_amount_inr != null && <span className="sub">approved {formatINR(c.approved_amount_inr)}</span>}
                     </td>
-                    <td>
-                      {c.garage_name}
-                      <span className="sub">{c.garage_network ? "network" : "non-network"}</span>
+                    <td className="wide-only">
+                      {c.garage ? (
+                        <>
+                          {c.garage.name}
+                          <span className="sub">{c.garage.network ? "network" : "non-network"}</span>
+                        </>
+                      ) : "—"}
                     </td>
                   </tr>
                 );

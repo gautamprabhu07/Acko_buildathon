@@ -1,487 +1,343 @@
-import React, { useMemo, useState } from "react";
+import React, { useState } from "react";
 import { api } from "./api.js";
+import { Card, KV } from "./ui.jsx";
+import { AssessmentWorkspace, Payout, ReasonDialog } from "./Assessment.jsx";
+import { DocumentsPanel, RequestDialog } from "./Documents.jsx";
 import { Copilot } from "./Copilot.jsx";
 import {
-  formatINR,
-  parseIST,
-  formatDate,
-  formatDateTime,
-  ageLabel,
-  slaState,
-  slaReason,
-  SLA_LABEL,
+  formatINR, formatDate, formatDateTime, sentence, words, isOpen, nextOwner,
+  slaState, slaReason, SLA_LABEL, STATUS_TONE, ASSESSMENT_LABEL,
 } from "./format.js";
-
-const STATUS_TONE = {
-  DOCS_PENDING: "st-open",
-  MANUAL_REVIEW: "st-progress",
-  SENIOR_REVIEW: "st-open",
-  CUSTOMER_CONFIRMATION_PENDING: "st-open",
-  REJECT_RECOMMENDED: "st-open",
-  FAST_TRACK_APPROVED: "st-good",
-  APPROVED: "st-good",
-  SETTLED: "st-good",
-  REJECTED: "st-bad",
-  AUTO_CLOSED: "st-closed",
-};
 
 const HOT_FLAGS = new Set(["POLICY_INACTIVE", "EXCLUSION", "TOTAL_LOSS_CANDIDATE"]);
 
-// Sensible next actions per current status (transitions the API accepts).
-const NEXT_ACTIONS = {
+// V1 transitions, offered only for legacy (intake_version 1) claims.
+const LEGACY_NEXT = {
   DOCS_PENDING: ["MANUAL_REVIEW", "AUTO_CLOSED"],
   MANUAL_REVIEW: ["APPROVED", "FAST_TRACK_APPROVED", "SENIOR_REVIEW", "REJECT_RECOMMENDED", "CUSTOMER_CONFIRMATION_PENDING", "DOCS_PENDING"],
   SENIOR_REVIEW: ["APPROVED", "REJECT_RECOMMENDED", "MANUAL_REVIEW", "CUSTOMER_CONFIRMATION_PENDING"],
   CUSTOMER_CONFIRMATION_PENDING: ["MANUAL_REVIEW", "REJECT_RECOMMENDED"],
   REJECT_RECOMMENDED: ["REJECTED", "MANUAL_REVIEW"],
-  REJECTED: [],
   FAST_TRACK_APPROVED: ["SETTLED"],
   APPROVED: ["SETTLED"],
-  SETTLED: [],
   AUTO_CLOSED: ["MANUAL_REVIEW"],
 };
 
-function Card({ title, children, bodyClass = "" }) {
-  return (
-    <section className="card">
-      <h3>{title}</h3>
-      <div className={`body ${bodyClass}`}>{children}</div>
-    </section>
-  );
-}
-
-function KV({ rows }) {
-  return (
-    <dl className="kv">
-      {rows.map(([k, v]) => (
-        <div key={k}>
-          <dt>{k}</dt>
-          <dd>{v}</dd>
-        </div>
-      ))}
-    </dl>
-  );
-}
-
-/**
- * Payout visualization from the engine's actual breakdown (payout.js):
- * a compact waterfall — gross estimate → depreciation → deductible → IDV cap
- * → payable — plus per-line bars when line data exists. Renders only real data.
- */
-function PayoutViz({ payout, estimateTotal }) {
-  const b = payout?.breakdown;
-  if (!b) return null;
-
-  const rows = [];
-  if (b.method === "theft") {
-    rows.push(["IDV", b.idv_inr], ["Deductible", -(b.deductible_inr ?? 0)]);
-  } else {
-    rows.push(
-      ["Gross estimate", b.gross_estimate_inr ?? estimateTotal],
-      ["Depreciation", -(b.total_depreciation_inr ?? 0)],
-      ["Deductible", -(b.deductible_inr ?? 0)]
-    );
-  }
-
-  const max = Math.max(...rows.map(([, v]) => Math.abs(v)), b.estimated_payable_inr ?? 0, 1);
-
-  return (
-    <div className="waterfall">
-      {rows.map(([label, v]) => (
-        <div key={label} className="wf-row">
-          <span className="wf-label">{label}</span>
-          <span className="wf-track">
-            <span
-              className={`wf-bar ${v < 0 ? "neg" : "pos"}`}
-              style={{ width: `${(Math.abs(v) / max) * 100}%` }}
-            />
-          </span>
-          <span className="wf-amt">{v < 0 ? `− ${formatINR(-v)}` : formatINR(v)}</span>
-        </div>
-      ))}
-      {b.capped_by_idv && (
-        <div className="wf-note">Capped by the policy IDV ({formatINR(b.idv_inr)}).</div>
-      )}
-      <div className="wf-row wf-total">
-        <span className="wf-label">Estimated payable</span>
-        <span className="wf-track">
-          <span className="wf-bar final" style={{ width: `${((b.estimated_payable_inr ?? 0) / max) * 100}%` }} />
-        </span>
-        <span className="wf-amt">{formatINR(b.estimated_payable_inr)}</span>
-      </div>
-      {b.note && <div className="wf-note">{b.note}</div>}
-      {(b.lines ?? []).length > 0 && (
-        <div className="wf-lines">
-          {b.lines.map((l, i) => (
-            <div key={i} className="wf-row" title={`${l.item} · ${l.part_type}`}>
-              <span className="wf-label">{l.item}</span>
-              <span className="wf-track">
-                <span
-                  className="wf-bar line"
-                  style={{ width: `${((l.payable_inr ?? 0) / max) * 100}%` }}
-                />
-              </span>
-              <span className="wf-amt">{formatINR(l.payable_inr)}</span>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function StatusPanel({ detail, inSync, onAct }) {
+function LegacyStatus({ claim, act }) {
+  const options = LEGACY_NEXT[claim.status] ?? [];
   const [status, setStatus] = useState("");
   const [note, setNote] = useState("");
   const [amount, setAmount] = useState("");
+  const [override, setOverride] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState(null);
-
-  const claim = detail;
-  const options = NEXT_ACTIONS[claim.status] ?? [];
-  const tri = claim.triage ?? {};
+  if (!options.length) return null;
   const approving = status === "APPROVED" || status === "FAST_TRACK_APPROVED";
-  // Authoritative payout: the backend's breakdown value when present, else the
-  // cached triage estimate. Same source the payout card displays.
-  const authoritativePayable = claim.payout?.breakdown?.estimated_payable_inr ?? tri.estimated_payable_inr;
-  const disabled = busy || !inSync;
+  // The customer withdrew at the no-claim bonus step: the API refuses approval
+  // without an explicit override.
+  const withdrawn = [...claim.history].reverse().find((h) => h.action === "NCB_DECISION")?.details?.confirm === false;
 
-  const submitStatus = async () => {
-    if (!status || !inSync) return;
-    setBusy(true);
-    setErr(null);
+  const apply = async (e) => {
+    e.preventDefault();
     const body = { status, note: note.trim() || undefined };
     if (approving) {
       const amt = parseInt(amount, 10);
       if (Number.isFinite(amt)) body.approved_amount_inr = amt;
-      else if ((authoritativePayable ?? null) !== null) body.approved_amount_inr = authoritativePayable;
+      else if (claim.estimated_payable_inr !== null) body.approved_amount_inr = claim.estimated_payable_inr;
+      if (withdrawn && override) body.override_withdrawal = true;
     }
-    const ok = await onAct(
-      () => api.changeStatus(claim.claim_id, body),
-      `${claim.claim_id} → ${status.replaceAll("_", " ")}`
-    );
+    setBusy(true);
+    const res = await act(claim.claim_id, () => api.legacyStatus(claim.claim_id, body), `${claim.claim_id} → ${words(status)}`);
     setBusy(false);
-    if (ok) {
+    if (res.ok) {
       setStatus("");
       setNote("");
       setAmount("");
-    } else {
-      setErr("The transition was rejected. Check the note/amount and the current status.");
+      setOverride(false);
     }
   };
 
-  const submitNote = async () => {
-    if (!note.trim() || !inSync) return;
-    setBusy(true);
-    const ok = await onAct(() => api.addNote(claim.claim_id, note.trim()), "Note added to the timeline");
-    setBusy(false);
-    if (ok) setNote("");
-  };
-
   return (
-    <div className="action-bar" title={inSync ? undefined : "Actions disabled while another claim loads"}>
-      <div className="field">
-        <label>Change status</label>
-        <select value={status} onChange={(e) => setStatus(e.target.value)} disabled={disabled}>
-          <option value="">{options.length ? "Choose next status…" : "No transition available"}</option>
-          {options.map((s) => (
-            <option key={s} value={s}>
-              {s.replaceAll("_", " ")}
-            </option>
-          ))}
-        </select>
-      </div>
-      {approving && (
-        <div className="field">
-          <label>Approved amount ₹</label>
-          <input
-            inputMode="numeric"
-            placeholder={authoritativePayable != null ? String(authoritativePayable) : "0"}
-            value={amount}
-            onChange={(e) => setAmount(e.target.value.replace(/[^0-9]/g, ""))}
-          />
-        </div>
-      )}
-      <div className="field">
-        <label>Note (audited)</label>
-        <input
-          type="text"
-          placeholder="Why? e.g. verified estimate with garage"
-          value={note}
-          onChange={(e) => setNote(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && inSync && (status ? submitStatus() : submitNote())}
-        />
-      </div>
-      <button className="btn teal" onClick={submitStatus} disabled={disabled || !status}>
-        Apply status
-      </button>
-      <button className="btn ghost" onClick={submitNote} disabled={disabled || !note.trim()}>
-        Add note only
-      </button>
-      {err && <span className="field-error">{err}</span>}
-    </div>
+    <Card title="Legacy claim: manual status change">
+      <form className="inline-form" onSubmit={apply}>
+        <label>
+          Next status
+          <select value={status} onChange={(e) => setStatus(e.target.value)}>
+            <option value="">Choose…</option>
+            {options.map((s) => (
+              <option key={s} value={s}>{sentence(s)}</option>
+            ))}
+          </select>
+        </label>
+        {approving && (
+          <label>
+            Approved ₹
+            <input inputMode="numeric" value={amount} placeholder={claim.estimated_payable_inr ?? ""} onChange={(e) => setAmount(e.target.value.replace(/\D/g, ""))} />
+          </label>
+        )}
+        <label className="grow">
+          Audit note
+          <input type="text" value={note} onChange={(e) => setNote(e.target.value)} />
+        </label>
+        {approving && withdrawn && (
+          <label className="override">
+            <span className="check">
+              <input type="checkbox" checked={override} onChange={(e) => setOverride(e.target.checked)} />
+              Customer withdrew this claim. Override and approve anyway.
+            </span>
+          </label>
+        )}
+        <button className="btn teal" disabled={busy || !status}>Apply status</button>
+      </form>
+    </Card>
   );
 }
 
-export function Detail({ detail, error, selectedId, meta, onAct, onClear }) {
-  const docLabels = meta?.document_labels ?? {};
-  const history = useMemo(() => detail?.history ?? [], [detail]);
-  const notifications = detail?.notifications ?? [];
+const DECISIONS = {
+  APPROVE: { title: "Approve claim", done: "approved", label: "Decision note" },
+  REJECT: { title: "Reject claim (final)", done: "rejected", label: "Reason the customer will see" },
+  ESCALATE: { title: "Escalate to senior review", done: "escalated", label: "Why does a senior need to look?" },
+};
 
-  if (error) {
+function DecisionDialog({ claim, decision, initialNote, initialAmount, onClose, submit }) {
+  const d = DECISIONS[decision];
+  const [amount, setAmount] = useState(initialAmount != null ? String(initialAmount) : "");
+  const [version] = useState(claim.version);
+  return (
+    <ReasonDialog
+      title={d.title}
+      label={d.label}
+      confirmLabel={`Confirm: ${d.title.toLowerCase()}`}
+      initial={initialNote}
+      onClose={onClose}
+      onSubmit={(note) =>
+        submit(
+          "decision",
+          { expected_version: version, decision, note, ...(decision === "APPROVE" && amount !== "" ? { approved_amount_inr: Number(amount) } : {}) },
+          `${claim.claim_id} ${d.done}`
+        )
+      }
+    >
+      {decision === "APPROVE" && (
+        <label>
+          Approved amount ₹ (leave blank for the engine payout of {formatINR(claim.estimated_payable_inr)})
+          <input inputMode="numeric" value={amount} onChange={(e) => setAmount(e.target.value.replace(/\D/g, ""))} />
+        </label>
+      )}
+      {decision === "REJECT" && <p className="warn-note">Rejection is final: this claim cannot be reopened.</p>}
+    </ReasonDialog>
+  );
+}
+
+/** Why approval is unavailable, stated from the claim's own fields. */
+function blockers(claim) {
+  const out = [];
+  if (claim.intake_version === 2 && claim.claim_type !== "theft" && claim.assessment_state !== "ACCEPTED") out.push("no accepted garage assessment");
+  if (claim.documents.missing.length) out.push("mandatory documents missing");
+  if (claim.document_requests.some((r) => r.status !== "ACCEPTED")) out.push("a document request is open or unreviewed");
+  if (claim.status === "CUSTOMER_CONFIRMATION_PENDING") out.push("waiting for the customer's no-claim bonus choice");
+  return out;
+}
+
+const TABS = [["review", "Review"], ["evidence", "Evidence"], ["copilot", "Copilot"], ["history", "History"]];
+
+export function Detail({ claimId, detail: claim, error, meta, act, onClear }) {
+  const [tab, setTab] = useState("review");
+  const [dialog, setDialog] = useState(null);
+
+  if (!claim)
     return (
       <div className="detail-pane">
-        <div className="error-box">
-          <div>{error}</div>
-          <button className="btn" onClick={onClear}>
-            ← Back to queue
-          </button>
+        <div className="detail-scroll">
+          <button className="btn ghost" onClick={onClear}>← Queue</button>
+          {error ? <div className="error-box">{error}</div> : <div className="empty">Loading claim {claimId}…</div>}
         </div>
       </div>
     );
-  }
-  if (!selectedId) {
-    return (
-      <div className="detail-pane empty">
-        <div className="placeholder">
-          <div className="big">☰</div>
-          <div>Select a claim from the queue to open the review workspace.</div>
-          <div style={{ fontSize: 12 }}>Press / to search. The full claim record opens here.</div>
-        </div>
-      </div>
-    );
-  }
-  if (!detail) {
-    return (
-      <div className="detail-pane">
-        <div className="placeholder">Loading claim {selectedId}…</div>
-      </div>
-    );
-  }
 
-  // Actions must only ever target the claim whose full record is loaded:
-  // while selectedId ≠ detail (a different claim is loading), disable them.
-  const inSync = detail != null && detail.claim_id === selectedId;
-
-  const { policy, garage, estimate, triage, payout } = detail;
-  const sla = slaState(detail);
-  // Ops detail returns `documents` as a flat submitted array; the required set
-  // comes from meta (B1 document table), missing from triage.
-  const submitted = Array.isArray(detail.documents) ? detail.documents : detail.documents?.submitted ?? [];
-  const required =
-    meta?.required_documents?.[detail.claim_type] ??
-    [...new Set([...submitted, ...(triage?.missing_documents ?? [])])];
-  const missing = triage?.missing_documents ?? required.filter((d) => !submitted.includes(d));
-  const estTotal = (estimate ?? []).reduce((s, l) => s + (l.amount_inr ?? 0), 0);
-  // A fresh breakdown is more accurate than the cached triage estimate.
-  const payable = payout?.breakdown?.estimated_payable_inr ?? triage?.estimated_payable_inr;
-  const hasBreakdown = payout?.breakdown != null;
+  const can = (a) => claim.allowed_actions.includes(a);
+  const submit = (action, body, msg) => act(claim.claim_id, () => api.write(claim.claim_id, action, body), msg);
+  const legacy = claim.intake_version !== 2;
+  const openRequest = claim.document_requests.find((r) => r.status !== "ACCEPTED");
+  const sla = slaState(claim);
+  const blocked = isOpen(claim.status) && !can("APPROVE") ? blockers(claim) : [];
+  const policy = claim.policy;
+  const evidenceAlert = openRequest?.status === "SUBMITTED" || claim.documents.missing.length > 0;
+  const money = claim.approved_amount_inr ?? claim.estimated_payable_inr;
 
   return (
     <div className="detail-pane">
-      <div className="detail-scroll">
-        <div className="detail-head">
-          <button className="btn ghost back-btn" onClick={onClear}>
-            ← Queue
-          </button>
-          <div className="grow">
-            <h2>
-              {detail.claim_id}{" "}
-              <span className={`status-badge ${STATUS_TONE[detail.status] ?? "st-closed"}`}>
-                {detail.status.replaceAll("_", " ")}
+      <header className="detail-head">
+        <button className="btn ghost back-btn" onClick={onClear} aria-label="Back to queue">←</button>
+        <div className="grow">
+          <h2>
+            {claim.claim_id} <span className={`status-badge ${STATUS_TONE[claim.status] ?? "st-closed"}`}>{words(claim.status)}</span>
+          </h2>
+          <div className="meta">
+            {policy.holder_first_name} · {policy.vehicle_reg_no} · {claim.claim_type} · {formatDate(claim.incident_date)}
+          </div>
+          <div className="meta">
+            <b>{nextOwner(claim)}</b>
+            {sla !== "closed" && (
+              <span title={slaReason(claim)}>
+                {" · "}
+                <span className={`sla-dot sla-${sla}`} />
+                B5 {SLA_LABEL[sla].replace("B5 ", "").toLowerCase()}: {slaReason(claim)}
               </span>
-            </h2>
-            <div className="meta">
-              {detail.claim_type} · incident {formatDate(detail.incident_date)} · reported{" "}
-              {formatDateTime(detail.reported_at)} ({ageLabel(detail.reported_at)} ago) ·{" "}
-              <span className={`sla-dot sla-${sla}`} title={slaReason(detail)} />{" "}
-              <span title={slaReason(detail)}>{SLA_LABEL[sla]}</span> · {detail.reminders_sent ?? 0} reminders
-            </div>
-            <div className="meta sla-reason">{slaReason(detail)}</div>
+            )}
           </div>
         </div>
+        <div className="head-money">
+          <b>{money === null ? "—" : formatINR(money)}</b>
+          <span className="hint">{claim.approved_amount_inr != null ? "approved" : money === null ? "not calculated" : "engine payable"}</span>
+        </div>
+        <button className="btn ghost close-btn" onClick={onClear}>Close</button>
+      </header>
 
-        <Card title="Payout">
-          <div className="payout-line">
-            {payable != null ? (
-              <span className="amt">{formatINR(payable)}</span>
-            ) : (
-              <span className="amt payout-pending-big">Pending</span>
-            )}
-            <span>{payable != null ? "engine estimate" : "— engine has not computed a payout yet"}</span>
-            {detail.approved_amount_inr != null && (
-              <>
-                <span className="amt" style={{ color: "var(--teal)" }}>
-                  {formatINR(detail.approved_amount_inr)}
-                </span>
-                <span>approved</span>
-              </>
-            )}
-          </div>
-          {hasBreakdown ? (
-            <PayoutViz payout={payout} estimateTotal={estTotal} />
-          ) : (
-            <div className="wf-note">
-              {payable === 0
-                ? "Computed payout is ₹0 (depreciation/deductible offset the estimate)."
-                : "Line-by-line breakdown appears here once the engine computes it."}
-            </div>
-          )}
-        </Card>
+      <div className="tabs" role="tablist">
+        {TABS.map(([k, label]) => (
+          <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? "active" : ""} onClick={() => setTab(k)}>
+            {label}
+            {k === "evidence" && evidenceAlert && <i className="tab-dot" title="Needs attention" />}
+          </button>
+        ))}
+      </div>
 
-        <Card title={`Routing — ${triage?.rule ? `rule ${triage.rule}` : "not triaged"}`}>
-          <div className="triage-box">
-            {triage?.reason ? (
-              <div className="reason">{triage.reason}</div>
-            ) : (
-              <div className="reason muted">
-                The triage engine has not assigned a rule to this claim yet.
-              </div>
+      <div className="detail-scroll">
+        {error && <div className="inline-error">Refresh failed: {error}</div>}
+
+        {tab === "review" && (
+          <>
+            {openRequest?.status === "SUBMITTED" && (
+              <button className="banner" onClick={() => setTab("evidence")}>
+                The customer sent the requested documents. Review them →
+              </button>
             )}
-            {(triage?.flags ?? []).length > 0 && (
-              <div style={{ marginTop: 6 }}>
-                {triage.flags.map((f) => (
-                  <div key={f.flag} className={`flag-line ${HOT_FLAGS.has(f.flag) ? "hot" : ""}`}>
-                    <span className="fname">{f.flag.replaceAll("_", " ")}</span>
-                    <span>{f.meaning ?? ""}</span>
-                  </div>
+            <AssessmentWorkspace
+              claim={claim}
+              meta={meta}
+              submit={submit}
+              can={can}
+              engine={
+                <Card title="Insurance engine" aside="Authoritative calculation">
+                  <Payout claim={claim} />
+                  {claim.engine && (
+                    <p className="engine-rec">
+                      <b>
+                        {claim.engine.status === "FAST_TRACK_APPROVED"
+                          ? "Fast-track eligible (recommendation only; your review is still required)"
+                          : `Rule ${claim.engine.rule}: ${words(claim.engine.status)}`}
+                      </b>
+                      <span className="sub">{claim.engine.reason}</span>
+                    </p>
+                  )}
+                  {claim.flags.map((f) => (
+                    <div key={f.flag} className={`flag-line ${HOT_FLAGS.has(f.flag) ? "hot" : ""}`}>
+                      <span className="fname">{sentence(f.flag)}</span>
+                      <span>{f.meaning}</span>
+                    </div>
+                  ))}
+                </Card>
+              }
+            />
+
+            <Card title="Claim facts">
+              <p className="quote">“{claim.description}”</p>
+              <KV
+                rows={[
+                  ["Policy", policy.policy_no],
+                  ["Vehicle", policy.vehicle_make_model],
+                  ["IDV", formatINR(policy.idv_inr)],
+                  ["Policy period", `${formatDate(policy.start_date)} → ${formatDate(policy.end_date)}`],
+                  ["Active on incident", policy.active_on_incident_date ? "Yes" : "No"],
+                  ["Zero-dep add-on", policy.zero_dep_addon ? "Yes" : "No"],
+                  ["NCB %", policy.ncb_percent],
+                  ["Chosen garage", claim.claim_type === "theft" ? "Not applicable" : claim.garage?.name],
+                  ["Assessment", ASSESSMENT_LABEL[claim.assessment_state]],
+                  ["Cause", claim.declarations?.cause],
+                  ["Valid licence", claim.declarations?.driver_had_valid_licence ? "Yes" : "No"],
+                  ["Alcohol involved", claim.declarations?.alcohol_involved ? "Yes" : "No"],
+                  ["Commercial use", claim.declarations?.commercial_use ? "Yes" : "No"],
+                ]}
+              />
+              {legacy && claim.estimate.length > 0 && (
+                <>
+                  <h4>Estimate on file</h4>
+                  <table className="est">
+                    <tbody>
+                      {claim.estimate.map((l) => (
+                        <tr key={l.line_no}>
+                          <td>{l.item}</td>
+                          <td>{sentence(l.part_type)}</td>
+                          <td className="num">{formatINR(l.amount_inr)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </>
+              )}
+            </Card>
+            {legacy && <LegacyStatus claim={claim} act={act} />}
+          </>
+        )}
+
+        {tab === "evidence" && <DocumentsPanel claim={claim} meta={meta} submit={submit} can={can} onRequest={() => setDialog({ type: "request" })} />}
+
+        {/* Stays mounted so the conversation survives tab switches. */}
+        <div hidden={tab !== "copilot"}>
+          <Copilot claim={claim} onPropose={setDialog} />
+        </div>
+
+        {tab === "history" && (
+          <>
+            <Card title={`Audit history (${claim.history.length})`}>
+              <ul className="timeline">
+                {[...claim.history].reverse().map((h, i) => (
+                  <li key={i}>
+                    <span className="when">{formatDateTime(h.occurred_at)}</span>
+                    <span className={`actor actor-${h.actor}`}>{h.actor}</span>
+                    <span className="what">
+                      <strong>{sentence(h.action)}</strong>
+                      {h.to_status && h.from_status !== h.to_status ? ` → ${words(h.to_status)}` : ""}
+                      {h.note && <span className="note"> · {h.note}</span>}
+                    </span>
+                  </li>
                 ))}
-              </div>
-            )}
-          </div>
-        </Card>
-
-        <Card title="Documents">
-          <div className="doc-list">
-            {required.map((d) => {
-              const have = submitted.includes(d);
-              return (
-                <span key={d} className={`doc-tag ${have ? "have" : "missing"}`}>
-                  {have ? "✓ " : "✗ "}
-                  {docLabels[d] ?? d}
-                </span>
-              );
-            })}
-            {required.length === 0 && <span className="sub">No document requirements on record.</span>}
-          </div>
-          {missing.length > 0 && (
-            <div style={{ marginTop: 8, fontSize: 12.5, color: "var(--warn)" }}>
-              Waiting on {missing.length} document{missing.length > 1 ? "s" : ""}. Reminders fire per B5
-              (72h apart, 3 max); the claim auto-closes 15 days after filing if nothing arrives.
-            </div>
-          )}
-        </Card>
-
-        <Card title="Policy & vehicle">
-          <KV
-            rows={[
-              ["Policy", policy?.policy_no],
-              ["Holder", policy?.holder_first_name],
-              ["City", policy?.city],
-              ["Vehicle", policy ? `${policy.vehicle_make_model}` : "—"],
-              ["Reg no", policy?.vehicle_reg_no],
-              ["IDV", formatINR(policy?.idv_inr)],
-              ["Policy period", policy ? `${formatDate(policy.start_date)} → ${formatDate(policy.end_date)}` : "—"],
-              ["Active on incident", policy?.active_on_incident_date ? "Yes" : "NO — check M-7"],
-              ["Zero-dep add-on", policy?.zero_dep_addon ? "Yes" : "No"],
-              ["NCB %", policy?.ncb_percent ?? "—"],
-              ["First registered", policy?.first_registration_date ? formatDate(policy.first_registration_date) : "—"],
-            ]}
-          />
-        </Card>
-
-        <Card title="Garage & declarations">
-          <KV
-            rows={[
-              ["Garage", garage?.name],
-              ["City", garage?.city],
-              ["Network", garage?.network ? "Network (cashless)" : "Non-network (reimbursement)"],
-              ["Cause", detail.declarations?.cause ?? "—"],
-              ["Valid licence", detail.declarations?.driver_had_valid_licence ? "Yes" : "NO"],
-              ["Alcohol involved", detail.declarations?.alcohol_involved ? "YES" : "No"],
-              ["Commercial use", detail.declarations?.commercial_use ? "YES" : "No"],
-            ]}
-          />
-          {detail.description && (
-            <p style={{ margin: "8px 0 0", fontSize: 12.5, color: "var(--navy-soft)" }}>
-              “{detail.description}”
-            </p>
-          )}
-        </Card>
-
-        <Card title={`Estimate — ${formatINR(estTotal)} gross`} bodyClass="p0">
-          {(estimate ?? []).length === 0 ? (
-            <div className="body">No estimate lines on file.</div>
-          ) : (
-            <table className="est">
-              <thead>
-                <tr>
-                  <th>#</th>
-                  <th>Item</th>
-                  <th>Part type</th>
-                  <th className="num">Amount ₹</th>
-                </tr>
-              </thead>
-              <tbody>
-                {estimate.map((l) => (
-                  <tr key={l.line_no}>
-                    <td>{l.line_no}</td>
-                    <td>{l.item}</td>
-                    <td>{l.part_type}</td>
-                    <td className="num">{(l.amount_inr ?? 0).toLocaleString("en-IN")}</td>
-                  </tr>
+              </ul>
+            </Card>
+            <Card title={`Notifications (${claim.notifications.length})`}>
+              <ul className="timeline">
+                {claim.notifications.map((n) => (
+                  <li key={n.id}>
+                    <span className="when">{formatDateTime(n.created_at)}</span>
+                    <span className="actor">{sentence(n.recipient)}</span>
+                    <span className="what">{n.message}</span>
+                  </li>
                 ))}
-              </tbody>
-            </table>
-          )}
-        </Card>
-
-        <Card title={`Audit history — ${history.length} entries`} bodyClass="p0">
-          {history.length === 0 ? (
-            <div className="body">No history yet.</div>
-          ) : (
-            <ul className="timeline">
-              {[...history].reverse().map((h, i) => (
-                <li key={i}>
-                  <span className="when">{formatDateTime(h.occurred_at)}</span>
-                  <span className={`actor actor-${h.actor}`}>{h.actor}</span>
-                  <span className="what">
-                    <strong>{h.action.replaceAll("_", " ")}</strong>
-                    {h.from_status && h.to_status
-                      ? ` — ${h.from_status.replaceAll("_", " ")} → ${h.to_status.replaceAll("_", " ")}`
-                      : h.to_status
-                        ? ` — → ${h.to_status.replaceAll("_", " ")}`
-                        : ""}
-                    {h.note ? <span className="note"> · {h.note}</span> : ""}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </Card>
-
-        <Card title={`Customer notifications — ${notifications.length}`} bodyClass="p0">
-          {notifications.length === 0 ? (
-            <div className="body">Nothing sent yet.</div>
-          ) : (
-            <ul className="timeline">
-              {notifications.map((n) => (
-                <li key={n.id}>
-                  <span className="when">{formatDateTime(n.created_at)}</span>
-                  <span className="actor actor-SYSTEM">{n.template}</span>
-                  <span className="what">{n.message}</span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </Card>
-        {/* Level 3B copilot: only claims the review agent investigates. */}
-        {["MANUAL_REVIEW", "SENIOR_REVIEW"].includes(detail.status) && (
-          <Copilot claimId={detail.claim_id} inSync={inSync} onAct={onAct} />
+              </ul>
+              {!claim.notifications.length && <p className="hint">Nothing sent yet.</p>}
+            </Card>
+          </>
         )}
       </div>
 
-      <StatusPanel detail={detail} inSync={inSync} onAct={onAct} />
+      <footer className="action-bar">
+        {blocked.length > 0 && <span className="blocked">Approval blocked: {blocked.join("; ")}.</span>}
+        <div className="row-actions">
+          {can("ADD_NOTE") && <button className="btn ghost" onClick={() => setDialog({ type: "note", version: claim.version })}>Add note</button>}
+          {can("REQUEST_DOCUMENTS") && !legacy && <button className="btn ghost" onClick={() => setDialog({ type: "request" })}>Request documents</button>}
+          {can("ESCALATE") && claim.status !== "SENIOR_REVIEW" && <button className="btn ghost" onClick={() => setDialog({ type: "decision", decision: "ESCALATE" })}>Escalate</button>}
+          {can("REJECT") && <button className="btn ghost danger" onClick={() => setDialog({ type: "decision", decision: "REJECT" })}>Reject</button>}
+          {isOpen(claim.status) && <button className="btn teal" disabled={!can("APPROVE")} onClick={() => setDialog({ type: "decision", decision: "APPROVE" })}>Approve</button>}
+          {!isOpen(claim.status) && <span className="hint">Claim is {words(claim.status)}: no further decisions.</span>}
+        </div>
+      </footer>
+
+      {dialog?.type === "request" && <RequestDialog claim={claim} meta={meta} initialReason={dialog.reason} submit={submit} onClose={() => setDialog(null)} />}
+      {dialog?.type === "decision" && <DecisionDialog claim={claim} decision={dialog.decision} initialNote={dialog.note} initialAmount={dialog.amount} submit={submit} onClose={() => setDialog(null)} />}
+      {dialog?.type === "note" && (
+        <ReasonDialog title="Add an internal note" label="Note (audited)" confirmLabel="Add note" onClose={() => setDialog(null)}
+          onSubmit={(note) => submit("notes", { expected_version: dialog.version, note }, "Note added")} />
+      )}
     </div>
   );
 }

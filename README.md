@@ -29,10 +29,60 @@ graph LR
   J["Judges' check_practice.py"] -->|Part C JSON| B
   B["Backend API (Express :8000)"] --> D[("Neon PostgreSQL")]
   B --- R["Rules engine (Level 2): payout, flags, triage R1-R8, outbox, SLA job"]
+  B --- A["AI agents (Level 3): 3A filing assistant, 3B review copilot"]
+  A --- M["ACKO AI gateway (OpenAI-compatible chat/completions)"]
 ```
 
 One database, one API. A claim filed in the customer app appears in the ops queue
-because both read and write the same tables.
+because both read and write the same tables. The AI agents act **only** through
+tools that call the same Level 2 engine and claim service — they can't touch the
+database directly, never approve money or reject a claim on their own, and every
+tool call is returned in the response's `tool_calls` trace.
+
+## Level 3 — AI agents
+
+Two agents, no framework — ~1,600 lines of dependency-free Node in
+`server/src/ai/` (details, exact schemas and guardrails:
+[docs/AI_AGENTS.md](docs/AI_AGENTS.md)):
+
+- **3A Claim-filing assistant (customer).** A guided chat that collects policy,
+  incident, garage and description into a structured draft. It can *preview* the
+  payout via the engine but has **no filing tool**: the chat never creates a
+  claim. When the draft is complete it is sealed with a deterministic
+  `claim_id` (`AI-` + hash of its content) and the customer's explicit confirm
+  submits it through the same `POST /api/claims` as the form — replays are the
+  documented idempotent no-op, and a typed "yes" in the chat creates nothing
+  (both tested).
+- **3B Claims-reviewer copilot (ops).** For `MANUAL_REVIEW`/`SENIOR_REVIEW`
+  claims it investigates with read-only tools (claim, policy, history, flags,
+  rule references), then recommends `APPROVE` / `REJECT_RECOMMENDED` /
+  `ESCALATE` / `NEED_MORE_INFO` with evidence and clause references, and drafts
+  the customer message. A human applies the decision through the ops API. Any
+  `approve_amount_inr` it proposes must be a number a tool returned that run —
+  invented amounts are rejected at the tool boundary.
+
+Runtime model: `vultr/glm-5.3-flash` (native tool-calling) via the ACKO gateway;
+override with `AI_MODEL`. Bounded at 8 tool turns with per-call token caps.
+
+Environment (server `.env`, never committed): `API_KEY` (or `AI_API_KEY`) —
+gateway key; `DATABASE_URL`; optional `AI_MODEL`, `AI_MAX_TOKENS`,
+`AI_GATEWAY_URL`, `AI_TIMEOUT_MS`, and `AI_TEST=1` for the AI test suite.
+See `.env.example` for the base setup.
+
+AI endpoints (full request/response shapes in docs/AI_AGENTS.md):
+
+| Method | Path | What |
+|---|---|---|
+| GET | `/api/ai/status` | Config check: `{ "ok": true, "model": "…" }` |
+| POST | `/api/ai/filing` | One 3A turn: `{ "message", "draft", "missing_fields", "ready_to_submit", "tool_calls" }` |
+| POST | `/api/ai/review` | One 3B investigation: `{ "message", "recommendation", "tool_calls" }` |
+
+AI test command (isolated Neon branch only — never the shared DB):
+
+```
+# server/  (with ../.env.ai pointing DATABASE_URL at the ai-agent-tests branch and AI_TEST=1)
+npm run test:ai     # 15 tests
+```
 
 ## Data model (server/migrations/001_init.sql)
 
@@ -55,7 +105,9 @@ including the judges' mandatory Part C contract (`POST /api/admin/reset`,
 - [x] Level 2 — shipped: payout calculator, B2 flags, R1–R8 triage, notification
   outbox, SLA job. `python check_practice.py http://localhost:8000` → **7/7**;
   52/52 backend tests. Both production builds verified.
-- [ ] Level 3 — PO has approved options 3A and 3B; implementation not started.
+- [x] Level 3 — shipped: 3A filing assistant + 3B review copilot (`server/src/ai/`),
+  tool-only facts, sealed drafts, single submission path, human-applies decisions.
+  15/15 AI tests on an isolated branch; `GET /api/ai/status` to check config.
 
 Deliverables: [PRODUCT_NOTE.md](PRODUCT_NOTE.md) · [DECISION_LOG.md](DECISION_LOG.md)
 Pending work and its parallel tracks: [docs/PENDING_TASKS.md](docs/PENDING_TASKS.md)

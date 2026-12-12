@@ -1,0 +1,20 @@
+{
+  "name": "@claimdesk/server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "node --env-file=../.env src/check-db.js",
+    "dev": "node --env-file=../.env --watch src/index.js",
+    "start": "node --env-file=../.env src/index.js",
+    "migrate": "node --env-file=../.env src/migrate.js",
+    "reset": "node --env-file=../.env src/reset-cli.js",
+    "test": "node --env-file=../.env --test"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "pg": "^8.23.1"
+  }
+}
+

@@ -12,6 +12,10 @@ url.searchParams.set("sslmode", "verify-full");
 
 export const pool = new pg.Pool({ connectionString: url.href });
 
+// Keep DATE columns as plain "YYYY-MM-DD" strings: all kit timestamps are IST
+// with no timezone suffix, and round-tripping through JS Date would shift them.
+pg.types.setTypeParser(1082, (v) => v);
+
 // Without this, an error on an idle connection would crash the process.
 pool.on("error", (err) => console.error("Postgres pool error:", err.message));
 

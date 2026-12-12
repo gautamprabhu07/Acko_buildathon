@@ -1,14 +1,20 @@
 {
-  "name": "acko",
+  "name": "claimdesk",
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "workspaces": [
+    "server",
+    "apps/customer",
+    "apps/ops"
+  ],
   "scripts": {
-    "db:check": "node --env-file=.env src/check-db.js"
-  },
-  "dependencies": {
-    "@neon/config": "^1.14.20",
-    "@neon/env": "^2.1.23",
-    "pg": "^8.23.1"
+    "db:check": "npm run -w @claimdesk/server check",
+    "migrate": "npm run -w @claimdesk/server migrate",
+    "reset": "npm run -w @claimdesk/server reset",
+    "dev:api": "npm run -w @claimdesk/server dev",
+    "dev:customer": "npm run -w @claimdesk/customer dev",
+    "dev:ops": "npm run -w @claimdesk/ops dev",
+    "test": "npm run -w @claimdesk/server test"
   }
 }

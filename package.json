@@ -1,0 +1,14 @@
+{
+  "name": "acko",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "db:check": "node --env-file=.env src/check-db.js"
+  },
+  "dependencies": {
+    "@neon/config": "^1.14.20",
+    "@neon/env": "^2.1.23",
+    "pg": "^8.23.1"
+  }
+}

@@ -292,6 +292,69 @@ table.est .num { text-align: right; font-variant-numeric: tabular-nums; }
 }
 .toast.error { background: var(--danger); }
 
+/* ---------- AI review copilot (Level 3B) ---------- */
+.ai-card h3 { display: flex; align-items: center; gap: 8px; }
+.ai-badge {
+  font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em;
+  background: var(--teal-soft); color: var(--teal); border-radius: 999px; padding: 2px 8px;
+  cursor: help;
+}
+.ai-body { display: flex; flex-direction: column; gap: 10px; }
+.ai-thread { display: flex; flex-direction: column; gap: 8px; max-height: 340px; overflow-y: auto; }
+.ai-empty { font-size: 12.5px; color: var(--navy-muted); }
+.ai-empty p { margin: 0 0 8px; }
+.ai-suggest { display: flex; flex-wrap: wrap; gap: 6px; }
+.ai-msg {
+  border-radius: var(--radius); padding: 8px 12px; font-size: 13px; max-width: 92%;
+  white-space: pre-wrap;
+}
+.ai-msg.user { align-self: flex-end; background: var(--navy); color: #f4efe6; }
+.ai-msg.assistant { align-self: flex-start; background: var(--bg-sunken); color: var(--navy); border: 1px solid var(--line); }
+.ai-msg.typing { color: var(--navy-muted); font-style: italic; }
+.ai-trace { margin-top: 8px; font-size: 11.5px; }
+.ai-trace summary { cursor: pointer; color: var(--teal); font-weight: 600; user-select: none; }
+.ai-call { border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; margin-top: 6px; background: var(--bg); }
+.ai-call.fail { border-color: var(--danger); }
+.ai-call-head { display: flex; align-items: center; gap: 6px; }
+.ai-call-name { font-weight: 650; color: var(--navy-soft); }
+.ai-call-ms { margin-left: auto; color: var(--navy-muted); font-variant-numeric: tabular-nums; }
+.ai-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--teal); flex: none; }
+.ai-dot.fail { background: var(--danger); }
+.ai-call-pre {
+  margin: 5px 0 0; white-space: pre-wrap; word-break: break-word; font-size: 10.5px;
+  color: var(--navy-soft); max-height: 130px; overflow-y: auto;
+}
+.ai-call-pre.result { color: var(--navy-muted); border-top: 1px dashed var(--line); padding-top: 4px; }
+.ai-error {
+  display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--danger);
+  background: #fbeae7; border: 1px solid #e4b6ad; border-radius: var(--radius); padding: 8px 12px;
+}
+.ai-rec { border: 1px solid var(--line-strong); border-left-width: 4px; border-radius: var(--radius); padding: 10px 12px; }
+.ai-rec.tone-good { border-left-color: var(--teal); }
+.ai-rec.tone-bad { border-left-color: var(--danger); }
+.ai-rec.tone-warn { border-left-color: var(--warn); }
+.ai-rec-head { display: flex; align-items: baseline; gap: 10px; font-size: 13px; color: var(--navy); }
+.ai-rec-why { font-size: 12.5px; color: var(--navy-soft); margin-top: 4px; }
+.ai-evidence { margin: 8px 0 0; padding-left: 18px; font-size: 12px; color: var(--navy-soft); }
+.ai-evidence li { margin-top: 3px; }
+.ai-clauses { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 5px; }
+.ai-missing { margin-top: 8px; font-size: 12px; color: var(--warn); }
+.ai-rec-actions { margin-top: 10px; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.ai-confirm-note { font-size: 11px; color: var(--navy-muted); }
+.ai-draft label { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--navy-muted); }
+.ai-draft textarea {
+  width: 100%; margin-top: 4px; font: inherit; font-size: 13px; color: var(--navy);
+  border: 1px solid var(--line-strong); border-radius: var(--radius); padding: 8px 10px; resize: vertical;
+  background: var(--bg);
+}
+.ai-draft-actions { display: flex; gap: 6px; margin-top: 6px; }
+.ai-input { display: flex; gap: 6px; }
+.ai-input input {
+  flex: 1; font: inherit; font-size: 13px; border: 1px solid var(--line-strong);
+  border-radius: var(--radius); padding: 8px 10px; background: var(--bg); color: var(--navy);
+}
+.ai-input input:focus, .ai-draft textarea:focus { outline: 2px solid var(--teal); outline-offset: -1px; border-color: var(--teal); }
+
 /* ---------- mobile: full-screen detail with back action ---------- */
 @media (max-width: 900px) {
   .queue-pane { width: 100%; min-width: 0; max-width: none; border-right: none; }
@@ -303,6 +366,8 @@ table.est .num { text-align: right; font-variant-numeric: tabular-nums; }
     position: fixed; inset: 52px 0 0 0; z-index: 30;
     background: var(--bg); overflow: hidden;
   }
+  /* No claim selected: don't blanket the queue with the empty placeholder. */
+  .detail-pane.empty { display: none; }
   .detail-scroll { padding: 12px 14px 24px; }
   .action-bar { padding: 10px 14px; }
   .action-bar input[type="text"] { width: 100%; }

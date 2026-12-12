@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { api } from "./api.js";
+import { Copilot } from "./Copilot.jsx";
 import {
   formatINR,
   parseIST,
@@ -241,7 +242,7 @@ export function Detail({ detail, error, selectedId, meta, onAct, onClear }) {
   }
   if (!selectedId) {
     return (
-      <div className="detail-pane">
+      <div className="detail-pane empty">
         <div className="placeholder">
           <div className="big">☰</div>
           <div>Select a claim from the queue to open the review workspace.</div>
@@ -474,6 +475,10 @@ export function Detail({ detail, error, selectedId, meta, onAct, onClear }) {
             </ul>
           )}
         </Card>
+        {/* Level 3B copilot: only claims the review agent investigates. */}
+        {["MANUAL_REVIEW", "SENIOR_REVIEW"].includes(detail.status) && (
+          <Copilot claimId={detail.claim_id} inSync={inSync} onAct={onAct} />
+        )}
       </div>
 
       <StatusPanel detail={detail} inSync={inSync} onAct={onAct} />

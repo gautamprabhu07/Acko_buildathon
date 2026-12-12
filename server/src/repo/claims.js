@@ -203,6 +203,7 @@ function validateClaimInput(input) {
   if (!incidentDate) throw new ValidationError("incident_date is required");
   if (!/^\d{4}-\d{2}-\d{2}$/.test(incidentDate))
     throw new ValidationError("incident_date must be YYYY-MM-DD");
+  if (Number.isNaN(Date.parse(incidentDate))) throw new ValidationError("incident_date is not a real date");
   if (input.reported_at && !/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2})?$/.test(input.reported_at))
     throw new ValidationError("reported_at must be YYYY-MM-DD or YYYY-MM-DDTHH:mm:ss");
   return { policyNo, garageId, claimType, incidentDate };
@@ -235,7 +236,7 @@ async function fileClaimOnce(input) {
   const documents = [...new Set(Array.isArray(input.documents_submitted) ? input.documents_submitted : [])];
   const estimate = Array.isArray(input.estimate) ? input.estimate : [];
   for (const line of estimate) {
-    if (!line?.item || !line?.part_type || !Number.isFinite(Number(line.amount_inr)))
+    if (!line?.item || !line?.part_type || !Number.isFinite(Number(line.amount_inr)) || Number(line.amount_inr) < 0 || Number(line.amount_inr) > 10_000_000)
       throw new ValidationError("each estimate line needs item, part_type and amount_inr");
   }
 
@@ -644,6 +645,14 @@ export async function changeStatusLocked(client, claimId, status, note, approved
       }
     }
 
+    const final = ["REJECTED", "SETTLED", "AUTO_CLOSED"].includes(locked.status);
+    if (final || (locked.status === "APPROVED" && !["APPROVED", "SETTLED"].includes(status)))
+      throw new ValidationError(`A ${locked.status} claim can't move to ${status}`, 409);
+    if (APPROVED_STATUSES.includes(status) && locked.status === "DOCS_PENDING")
+      throw new ValidationError("Documents are still outstanding", 409);
+    if (approvedAmountInr != null && (!Number.isInteger(approvedAmountInr) || approvedAmountInr < 0))
+      throw new ValidationError("approved_amount_inr must be a whole number of rupees");
+
     let payoutAdjustment = null;
     let payable = locked.estimated_payable_inr;
     let breakdown = locked.payout_breakdown;
@@ -709,6 +718,11 @@ export async function changeStatusLocked(client, claimId, status, note, approved
         }
       }
     }
+
+    // A recompute wins over an older, higher figure sent by the screen.
+    if (payoutAdjustment && approvedAmountInr != null) approvedAmountInr = Math.min(approvedAmountInr, payable);
+    if (approvedAmountInr != null && payable != null && approvedAmountInr > payable)
+      throw new ValidationError(`approved_amount_inr can't exceed the payout of ${payable}`);
 
     await client.query(
       `update claims set status = $2, status_updated_at = $3,

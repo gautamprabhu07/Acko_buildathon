@@ -27,6 +27,14 @@ import { query } from "./db.js";
 import { istNow } from "./lib/time.js";
 
 const app = express();
+// Express 4 ignores rejected promises; without this one bad request ends the process.
+for (const method of ["get", "post"]) {
+  const register = app[method].bind(app);
+  app[method] = (path, ...handlers) =>
+    handlers.length
+      ? register(path, ...handlers.map((fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next)))
+      : register(path); // app.get(name) reads a setting
+}
 app.use(cors()); // customer (3000) and ops (3001) are separate origins
 app.use(express.json({ limit: "1mb" }));
 

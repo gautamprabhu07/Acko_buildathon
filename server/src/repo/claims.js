@@ -203,8 +203,23 @@ function validateClaimInput(input) {
   if (!incidentDate) throw new ValidationError("incident_date is required");
   if (!/^\d{4}-\d{2}-\d{2}$/.test(incidentDate))
     throw new ValidationError("incident_date must be YYYY-MM-DD");
+  // The regex accepts "2026-13-45"; Postgres rejects it with an unhandled 22008.
+  // Validate as a real calendar date so bad input is a 400, never a crash.
+  const parsedIncident = new Date(`${incidentDate}T00:00:00Z`);
+  if (
+    Number.isNaN(parsedIncident.getTime()) ||
+    parsedIncident.toISOString().slice(0, 10) !== incidentDate
+  )
+    throw new ValidationError(`incident_date is not a real calendar date: "${incidentDate}"`);
   if (input.reported_at && !/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2})?$/.test(input.reported_at))
     throw new ValidationError("reported_at must be YYYY-MM-DD or YYYY-MM-DDTHH:mm:ss");
+  if (input.reported_at) {
+    const parsedReported = new Date(
+      input.reported_at.length === 10 ? `${input.reported_at}T00:00:00Z` : `${input.reported_at}Z`
+    );
+    if (Number.isNaN(parsedReported.getTime()))
+      throw new ValidationError(`reported_at is not a real date/time: "${input.reported_at}"`);
+  }
   return { policyNo, garageId, claimType, incidentDate };
 }
 

@@ -194,6 +194,18 @@ test("validation: unknown policy, garage, claim type and status", async () => {
   assert.equal(badStatus.status, 400);
   const noPolicy = await post("/api/claims", {});
   assert.equal(noPolicy.status, 400);
+
+  // A well-formed but impossible date must be a 400, not an unhandled
+  // Postgres 22008 that takes the server down (found live 16:04).
+  const before = await get("/api/health");
+  assert.equal(before.status, 200);
+  const badDate = await post("/api/claims", { ...pc, incident_date: "2026-13-45" });
+  assert.equal(badDate.status, 400);
+  assert.ok(badDate.body.error.includes("calendar date"));
+  const badDate2 = await post("/api/claims", { ...pc, reported_at: "2026-02-30T10:00:00" });
+  assert.equal(badDate2.status, 400);
+  const after = await get("/api/health");
+  assert.equal(after.status, 200, "server must survive invalid dates");
 });
 
 test("re-filing the same claim_id does not duplicate or re-notify", async () => {

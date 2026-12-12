@@ -150,6 +150,39 @@ export function DocumentIcon({ size = 20 }) {
   );
 }
 
+export function ChartIcon({ size = 22 }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path d="M4 19.5h16" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+      <path d="M6.5 16V11M11 16V7.5M15.5 16v-3M20 16V5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+export function ShieldCheck({ size = 22 }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path
+        d="M12 3.5l7 2.6v5.1c0 4.3-2.9 7.5-7 9.3-4.1-1.8-7-5-7-9.3V6.1l7-2.6z"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinejoin="round"
+      />
+      <path d="M8.7 11.8l2.2 2.2 4.4-4.6" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+export function RouteIcon({ size = 22 }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <circle cx="6" cy="6" r="2.2" stroke="currentColor" strokeWidth="1.5" />
+      <circle cx="18" cy="18" r="2.2" stroke="currentColor" strokeWidth="1.5" />
+      <path d="M8.2 6h5.3a3 3 0 010 6H9.5a3 3 0 000 6h6.3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+    </svg>
+  );
+}
+
 export function CarIcon({ size = 20 }) {
   return (
     <svg

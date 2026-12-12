@@ -188,7 +188,7 @@ export const STATUS_COPY = {
     label: "With a claims executive",
     title: "A claims executive is looking at your claim.",
     description:
-      "Most claims take a few working days to review. They may call you if they need anything, and we'll message you as soon as something changes.",
+      "They may call you if they need anything, and we'll message you here as soon as something changes.",
     tone: "wait",
     short: "In review",
   },

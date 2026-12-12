@@ -153,6 +153,7 @@ export default function FileClaim() {
 
   // Review
   const [consent, setConsent] = useState(false);
+  const [consentError, setConsentError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   const claimTypes =
@@ -329,9 +330,13 @@ export default function FileClaim() {
     event?.preventDefault();
     if (submitting) return;
     if (!consent) {
-      showError("Please confirm the details are accurate before sending.");
+      setConsentError("Tick this box to confirm your details, then send your claim.");
+      const box = document.getElementById("claim-consent");
+      box?.scrollIntoView({ block: "center", behavior: "smooth" });
+      requestAnimationFrame(() => box?.focus());
       return;
     }
+    setConsentError("");
     if (!policy || !garageId) {
       showError("Some details are missing. Go back and check your policy and garage.");
       return;
@@ -537,7 +542,11 @@ export default function FileClaim() {
             estimate={estimate}
             estimateTotal={estimateTotal}
             consent={consent}
-            setConsent={setConsent}
+            setConsent={(value) => {
+              setConsent(value);
+              if (value) setConsentError("");
+            }}
+            consentError={consentError}
             submitting={submitting}
             goToStep={setStep}
           />
@@ -1222,6 +1231,7 @@ function StepReview({
   estimateTotal,
   consent,
   setConsent,
+  consentError,
   submitting,
   goToStep,
 }) {
@@ -1239,181 +1249,225 @@ function StepReview({
         ]
       : estimate.filter((line) => line.item.trim() || Number(line.amount_inr) > 0);
 
+  const readyDocs = required.length - missingDocs.length;
+
   return (
     <div className="step-body review-body">
-      <ReviewSection title="Policy and car" onEdit={() => goToStep(0)}>
-        <dl className="review-dl">
-          <div>
-            <dt>Car</dt>
-            <dd>
-              {policy?.vehicle_make_model} · {policy?.vehicle_reg_no}
-            </dd>
-          </div>
-          <div>
-            <dt>Policy</dt>
-            <dd>
-              {policy?.policy_no} · {policy?.holder_first_name}
-            </dd>
-          </div>
-          <div>
-            <dt>Cover</dt>
-            <dd>
-              IDV {inr(policy?.idv_inr)}
-              {policy?.zero_dep_addon ? " · zero-dep included" : ""}
-            </dd>
-          </div>
-        </dl>
-      </ReviewSection>
-
-      <ReviewSection title="What happened" onEdit={() => goToStep(1)}>
-        <dl className="review-dl">
-          <div>
-            <dt>Claim type</dt>
-            <dd>{CLAIM_TYPE_LABELS[claimType] ?? titleCase(claimType)}</dd>
-          </div>
-          <div>
-            <dt>Date</dt>
-            <dd>{formatDate(incidentDate)}</dd>
-          </div>
-          <div>
-            <dt>Cause</dt>
-            <dd>{causeLabel}</dd>
-          </div>
-          <div>
-            <dt>Description</dt>
-            <dd className="review-description">{description}</dd>
-          </div>
-          <div>
-            <dt>Declarations</dt>
-            <dd>{declarationSummary}</dd>
-          </div>
-        </dl>
-      </ReviewSection>
-
-      <ReviewSection title="Garage" onEdit={() => goToStep(2)}>
-        {selectedGarage ? (
+      <div className="review-main">
+        <ReviewSection title="Policy and car" onEdit={() => goToStep(0)}>
           <dl className="review-dl">
             <div>
-              <dt>Garage</dt>
-              <dd>{selectedGarage.name}</dd>
-            </div>
-            <div>
-              <dt>City</dt>
-              <dd>{selectedGarage.city}</dd>
-            </div>
-            <div>
-              <dt>Payment</dt>
+              <dt>Car</dt>
               <dd>
-                {selectedGarage.network
-                  ? "Cashless with the garage"
-                  : "You pay, then we reimburse"}
+                {policy?.vehicle_make_model} · {policy?.vehicle_reg_no}
+              </dd>
+            </div>
+            <div>
+              <dt>Policy</dt>
+              <dd>
+                {policy?.policy_no} · {policy?.holder_first_name}
+              </dd>
+            </div>
+            <div>
+              <dt>Cover</dt>
+              <dd>
+                IDV {inr(policy?.idv_inr)}
+                {policy?.zero_dep_addon ? " · zero-dep included" : ""}
               </dd>
             </div>
           </dl>
-        ) : (
-          <p className="empty-note">No garage selected.</p>
-        )}
-      </ReviewSection>
+        </ReviewSection>
 
-      <ReviewSection title="Documents" onEdit={() => goToStep(3)}>
-        <ul className="review-doc-list">
-          {required.map((doc) => {
-            const have = chosenDocs.includes(doc);
-            return (
-              <li key={doc} className={have ? "have" : "missing"}>
-                <span className="review-doc-icon" aria-hidden="true">
-                  {have ? <Check size={12} /> : "–"}
-                </span>
-                <span>{docLabel(doc, meta)}</span>
-                <span className="review-doc-state">
-                  {have ? "Ready" : "Sharing later"}
-                </span>
-              </li>
-            );
-          })}
-        </ul>
-        {missingDocs.length > 0 && (
-          <p className="hint">
-            We'll ask for the missing documents on your claim page.
-          </p>
-        )}
-      </ReviewSection>
-
-      <ReviewSection title="Repair estimate" onEdit={() => goToStep(4)}>
-        {claimType === "theft" ? (
+        <ReviewSection title="What happened" onEdit={() => goToStep(1)}>
           <dl className="review-dl">
             <div>
-              <dt>Basis</dt>
-              <dd>Car's insured value (IDV)</dd>
+              <dt>Claim type</dt>
+              <dd>{CLAIM_TYPE_LABELS[claimType] ?? titleCase(claimType)}</dd>
             </div>
             <div>
-              <dt>IDV</dt>
-              <dd>{inr(policy?.idv_inr)}</dd>
+              <dt>Date</dt>
+              <dd>{formatDate(incidentDate)}</dd>
             </div>
             <div>
-              <dt>Compulsory deductible</dt>
-              <dd>−{inr(1000)}</dd>
+              <dt>Cause</dt>
+              <dd>{causeLabel}</dd>
+            </div>
+            <div>
+              <dt>Description</dt>
+              <dd className="review-description">{description}</dd>
+            </div>
+            <div>
+              <dt>Declarations</dt>
+              <dd>{declarationSummary}</dd>
             </div>
           </dl>
-        ) : (
-          <>
-            <div className="review-estimate">
-              {usableEstimate.map((line, index) => (
-                <div key={index}>
-                  <span>{line.item || "Untitled item"}</span>
-                  <span className="review-part">
-                    {PART_LABELS[line.part_type] ?? titleCase(line.part_type)}
+        </ReviewSection>
+
+        <ReviewSection title="Garage" onEdit={() => goToStep(2)}>
+          {selectedGarage ? (
+            <dl className="review-dl">
+              <div>
+                <dt>Garage</dt>
+                <dd>{selectedGarage.name}</dd>
+              </div>
+              <div>
+                <dt>City</dt>
+                <dd>{selectedGarage.city}</dd>
+              </div>
+              <div>
+                <dt>Payment</dt>
+                <dd>
+                  {selectedGarage.network
+                    ? "Cashless with the garage"
+                    : "You pay, then we reimburse"}
+                </dd>
+              </div>
+            </dl>
+          ) : (
+            <p className="empty-note">No garage selected.</p>
+          )}
+        </ReviewSection>
+
+        <ReviewSection title="Documents" onEdit={() => goToStep(3)}>
+          <ul className="review-doc-list">
+            {required.map((doc) => {
+              const have = chosenDocs.includes(doc);
+              return (
+                <li key={doc} className={have ? "have" : "missing"}>
+                  <span className="review-doc-icon" aria-hidden="true">
+                    {have ? <Check size={12} /> : "–"}
                   </span>
-                  <span>{inr(line.amount_inr)}</span>
-                </div>
-              ))}
-            </div>
-            <div className="review-total">
-              <span>Estimate total</span>
-              <strong>{inr(estimateTotal)}</strong>
-            </div>
-          </>
-        )}
-      </ReviewSection>
+                  <span>{docLabel(doc, meta)}</span>
+                  <span className="review-doc-state">
+                    {have ? "Ready" : "Sharing later"}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+          {missingDocs.length > 0 && (
+            <p className="hint">
+              We'll ask for the missing documents on your claim page.
+            </p>
+          )}
+        </ReviewSection>
 
-      <div className="consent-box">
-        <label className="consent">
-          <input
-            type="checkbox"
-            checked={consent}
-            onChange={(event) => setConsent(event.target.checked)}
-          />
-          <span>
-            I confirm these details are true and complete to the best of my
-            knowledge.
-          </span>
-        </label>
-        <p className="hint">
-          Sending this doesn't approve the claim. We'll check it and tell you
-          what happens next.
-        </p>
-      </div>
+        <ReviewSection title="Repair estimate" onEdit={() => goToStep(4)}>
+          {claimType === "theft" ? (
+            <dl className="review-dl">
+              <div>
+                <dt>Basis</dt>
+                <dd>Car's insured value (IDV)</dd>
+              </div>
+              <div>
+                <dt>IDV</dt>
+                <dd>{inr(policy?.idv_inr)}</dd>
+              </div>
+              <div>
+                <dt>Compulsory deductible</dt>
+                <dd>−{inr(1000)}</dd>
+              </div>
+            </dl>
+          ) : (
+            <>
+              <div className="review-estimate">
+                {usableEstimate.map((line, index) => (
+                  <div key={index}>
+                    <span>{line.item || "Untitled item"}</span>
+                    <span className="review-part">
+                      {PART_LABELS[line.part_type] ?? titleCase(line.part_type)}
+                    </span>
+                    <span>{inr(line.amount_inr)}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="review-total">
+                <span>Estimate total</span>
+                <strong>{inr(estimateTotal)}</strong>
+              </div>
+            </>
+          )}
+        </ReviewSection>
 
-      <div className="next-strip">
-        <p className="eyebrow">After you send</p>
-        <ol>
-          <li>
-            <span>1</span> We check your policy and documents.
-          </li>
-          <li>
-            <span>2</span> A claims executive reviews anything that needs a
-            person.
-          </li>
-          <li>
-            <span>3</span> You get a repair date or a payout decision here.
-          </li>
-        </ol>
-        {submitting && (
-          <p className="hint" aria-live="polite">
-            Sending your claim…
+        <div className={`consent-box${consentError ? " has-error" : ""}`}>
+          <label className="consent">
+            <input
+              id="claim-consent"
+              type="checkbox"
+              checked={consent}
+              aria-invalid={Boolean(consentError)}
+              aria-describedby={consentError ? "consent-error" : undefined}
+              onChange={(event) => setConsent(event.target.checked)}
+            />
+            <span>
+              I confirm these details are true and complete to the best of my
+              knowledge.
+            </span>
+          </label>
+          {consentError && (
+            <p className="consent-error" id="consent-error" role="alert">
+              {consentError}
+            </p>
+          )}
+          <p className="hint">
+            Sending this doesn't approve the claim. We'll check it and tell you
+            what happens next.
           </p>
-        )}
+        </div>
       </div>
+
+      <aside className="review-aside" aria-label="Claim summary">
+        <div className="review-summary">
+          <p className="eyebrow">Your claim at a glance</p>
+          <dl className="review-summary-list">
+            <div>
+              <dt>Car</dt>
+              <dd>{policy?.vehicle_make_model || "—"}</dd>
+            </div>
+            <div>
+              <dt>Garage</dt>
+              <dd>{selectedGarage?.name || "Not chosen"}</dd>
+            </div>
+            <div>
+              <dt>Documents</dt>
+              <dd>
+                {readyDocs} of {required.length} ready
+              </dd>
+            </div>
+          </dl>
+          <div className="review-summary-total">
+            <span>{claimType === "theft" ? "Insured value" : "Repair estimate"}</span>
+            <strong>
+              {inr(claimType === "theft" ? policy?.idv_inr : estimateTotal)}
+            </strong>
+          </div>
+          <p className="review-summary-note">
+            Deductions and the final amount are shown after we check your
+            documents. Nothing is approved until a claims executive reviews it.
+          </p>
+        </div>
+
+        <div className="next-strip">
+          <p className="eyebrow">After you send</p>
+          <ol>
+            <li>
+              <span>1</span> We check your policy and documents.
+            </li>
+            <li>
+              <span>2</span> A claims executive reviews anything that needs a
+              person.
+            </li>
+            <li>
+              <span>3</span> You get a repair date or a payout decision here.
+            </li>
+          </ol>
+          {submitting && (
+            <p className="hint" aria-live="polite">
+              Sending your claim…
+            </p>
+          )}
+        </div>
+      </aside>
     </div>
   );
 }

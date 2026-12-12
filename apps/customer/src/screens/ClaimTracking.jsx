@@ -13,7 +13,7 @@ import {
   statusCopy,
   titleCase,
 } from "../lib/format.js";
-import { calculatePayout, serverBreakdownToCalc } from "../lib/payout.js";
+import { serverBreakdownToCalc } from "../lib/payout.js";
 import {
   Check,
   CheckCircle,
@@ -29,6 +29,21 @@ const FINAL_STATUSES = [
   "AUTO_CLOSED",
   "REJECT_RECOMMENDED",
 ];
+
+const STAGES = ["Filed", "Documents", "Review", "Outcome"];
+
+function stageIndex(status) {
+  if (status === "DOCS_PENDING") return 1;
+  if (status === "AUTO_CLOSED") return 3;
+  if (
+    ["MANUAL_REVIEW", "SENIOR_REVIEW", "REJECT_RECOMMENDED", "CUSTOMER_CONFIRMATION_PENDING"].includes(
+      status
+    )
+  ) {
+    return 2;
+  }
+  return 3;
+}
 
 const ACTION_LABELS = {
   CLAIM_FILED: "Claim filed",
@@ -76,7 +91,6 @@ export default function ClaimTracking({ claimId }) {
   const [reloadKey, setReloadKey] = useState(0);
 
   const [fullPolicy, setFullPolicy] = useState(null);
-  const [policyClaims, setPolicyClaims] = useState(null);
 
   const [docPanelOpen, setDocPanelOpen] = useState(false);
   const [docSelection, setDocSelection] = useState([]);
@@ -113,58 +127,33 @@ export default function ClaimTracking({ claimId }) {
     if (!claim?.policy?.policy_no) return;
     let live = true;
     setFullPolicy(null);
-    setPolicyClaims(null);
-    Promise.allSettled([
-      api.getPolicy(claim.policy.policy_no),
-      api.getClaims(claim.policy.policy_no),
-    ]).then(([policyResult, claimsResult]) => {
-      if (!live) return;
-      if (policyResult.status === "fulfilled") {
-        setFullPolicy(policyResult.value.policy ?? null);
-      }
-      if (claimsResult.status === "fulfilled") {
-        setPolicyClaims(claimsResult.value.claims ?? []);
-      }
-    });
+    api
+      .getPolicy(claim.policy.policy_no)
+      .then((data) => {
+        if (live) setFullPolicy(data.policy ?? null);
+      })
+      .catch(() => {});
     return () => {
       live = false;
     };
   }, [claim?.claim_id, claim?.policy?.policy_no, reloadKey]);
 
-  const approvedBefore = useMemo(() => {
-    if (!claim || !policyClaims) return 0;
-    const start = fullPolicy?.start_date ?? claim.policy?.start_date;
-    const end = fullPolicy?.end_date ?? claim.policy?.end_date;
-    return policyClaims.filter(
-      (row) =>
-        row.claim_id !== claim.claim_id &&
-        ["FAST_TRACK_APPROVED", "APPROVED", "SETTLED"].includes(row.status) &&
-        (!start || row.incident_date >= start) &&
-        (!end || row.incident_date <= end)
-    ).length;
-  }, [claim, policyClaims, fullPolicy]);
-
-  const calc = useMemo(() => {
-    if (!claim) return null;
-    const sourcePolicy = fullPolicy ?? claim.policy;
-    return calculatePayout({
-      policy: sourcePolicy,
-      estimate: claim.estimate ?? [],
-      claimType: claim.claim_type,
-      incidentDate: claim.incident_date,
-      approvedClaimsBefore: approvedBefore,
-    });
-  }, [claim, fullPolicy, approvedBefore]);
-
   const serverCalc = serverBreakdownToCalc(claim?.payout?.breakdown);
-  const displayCalc = serverCalc ?? calc;
+  // The backend is the only payout calculator: if it hasn't produced a
+  // breakdown (pre-automation seed claims), we show no maths at all rather
+  // than a client-side guess that could disagree with the recorded amounts.
+  const displayCalc = serverCalc;
   const approvedAmount = claim?.payout?.approved_amount_inr;
   const estimatedAmount = claim?.payout?.estimated_payable_inr;
   const payoutAmount =
     approvedAmount ?? estimatedAmount ?? displayCalc?.total ?? null;
+  const claimEstimateTotal = (claim?.estimate ?? []).reduce(
+    (sum, line) => sum + (Number(line.amount_inr) || 0),
+    0
+  );
+  const showEstimateComparison =
+    !displayCalc && claimEstimateTotal > 0 && payoutAmount != null;
   const missing = claim?.documents?.missing ?? [];
-  const copy = claim ? statusCopy(claim.status) : null;
-
   const decisionEntry = useMemo(() => {
     if (!claim?.timeline) return null;
     return [...claim.timeline]
@@ -172,19 +161,34 @@ export default function ClaimTracking({ claimId }) {
       .find((entry) => entry.action === "NCB_DECISION");
   }, [claim]);
 
+  const baseCopy = claim ? statusCopy(claim.status) : null;
+  const copy =
+    claim &&
+    decisionEntry &&
+    claim.status === "CUSTOMER_CONFIRMATION_PENDING"
+      ? {
+          label: "Your decision",
+          title: "Your choice is recorded.",
+          description:
+            "You've told us what you'd like to do. A claims executive will confirm the next step on your claim.",
+          tone: "wait",
+          short: "Recorded",
+        }
+      : baseCopy;
+
   const ncbAmount = claim?.ncb_at_stake_inr ?? 0;
   const ncbPercent = fullPolicy?.ncb_percent ?? null;
+  // The engine decides NCB eligibility (R6 → CUSTOMER_CONFIRMATION_PENDING with
+  // the NCB_ADVISORY flag). The client only checks whether that decision is
+  // still open; it never re-derives the payout-vs-NCB comparison itself.
   const ncbEligible = Boolean(
     claim &&
       !decisionEntry &&
-      ncbAmount > 0 &&
-      payoutAmount != null &&
-      payoutAmount > 0 &&
-      payoutAmount < ncbAmount &&
-      missing.length === 0 &&
-      !FINAL_STATUSES.includes(claim.status)
+      claim.status === "CUSTOMER_CONFIRMATION_PENDING" &&
+      (claim.flags ?? []).includes("NCB_ADVISORY")
   );
   const ncbDifference = Math.max(0, ncbAmount - (payoutAmount ?? 0));
+  const ncbScale = Math.max(ncbAmount, payoutAmount ?? 0, 1);
 
   async function refreshClaim() {
     const data = await api.getClaim(claimId);
@@ -297,6 +301,14 @@ export default function ClaimTracking({ claimId }) {
     ? `${claim.policy.vehicle_make_model} · ${claim.policy.vehicle_reg_no}`
     : "Car claim";
   const isApproved = approvedAmount != null;
+  const declined = ["REJECTED", "AUTO_CLOSED"].includes(claim.status);
+  const withdrawn = Boolean(
+    decisionEntry &&
+      claim.status === "CUSTOMER_CONFIRMATION_PENDING" &&
+      isWithdrawn(decisionEntry)
+  );
+  const canShareDocs = !declined && claim.status !== "SETTLED";
+  const showRepairNote = !declined && !withdrawn && claim.status !== "REJECT_RECOMMENDED";
   const difference =
     displayCalc && payoutAmount != null
       ? payoutAmount - displayCalc.total
@@ -359,12 +371,14 @@ export default function ClaimTracking({ claimId }) {
             </p>
           </section>
 
+          <ClaimProgress status={claim.status} tone={copy.tone} />
+
           <NextAction
             claim={claim}
             copy={copy}
             missing={missing}
             onOpenDocs={openDocPanel}
-            hasDecision={Boolean(decisionEntry)}
+            decisionEntry={decisionEntry}
           />
 
           <section className="section payout-section" aria-labelledby="payout-heading">
@@ -377,50 +391,83 @@ export default function ClaimTracking({ claimId }) {
 
             <div className="payout-head">
               <span className="payout-label">
-                {isApproved
-                  ? "Approved payout"
-                  : estimatedAmount != null
-                    ? "Estimated payout"
-                    : displayCalc
-                      ? "Indicative payout"
-                      : "Payout"}
+                {declined
+                  ? "No payout"
+                  : withdrawn
+                    ? "No payout on this claim"
+                    : isApproved
+                      ? "Approved payout"
+                      : estimatedAmount != null
+                        ? "Estimated payout"
+                        : displayCalc
+                          ? "Indicative payout"
+                          : "Payout"}
               </span>
-              <strong className="payout-amount">
-                {payoutAmount != null ? inr(payoutAmount) : "—"}
+              <strong
+                className={`payout-amount${
+                  declined || withdrawn || payoutAmount == null ? " is-pending" : ""
+                }`}
+              >
+                {declined || withdrawn
+                  ? "—"
+                  : payoutAmount != null
+                    ? inr(payoutAmount)
+                    : "To be worked out"}
               </strong>
               <p className="payout-sub">
-                {isApproved
-                  ? "This is the amount approved by the claims team."
-                  : payoutAmount != null
-                    ? "An estimate based on your figures. The claims team confirms the final amount."
-                    : "We'll show the payout breakdown once we have the repair estimate."}
+                {withdrawn
+                  ? "You chose to keep your no-claim bonus, so nothing is paid on this claim."
+                  : declined
+                    ? "This claim wasn't approved, so there's no payment on it."
+                    : isApproved
+                      ? "This is the amount approved by the claims team."
+                      : payoutAmount != null
+                        ? "An estimate based on your figures. The claims team confirms the final amount."
+                        : "We'll show the payout breakdown once we have your repair estimate."}
               </p>
             </div>
 
-            {displayCalc ? (
+            {withdrawn ? (
+              <div className="soft-note">
+                <Info />
+                <p>
+                  Your no-claim bonus stays intact. Nothing is paid out on this
+                  claim.
+                </p>
+              </div>
+            ) : displayCalc && !declined ? (
               <PayoutBreakdown
                 calc={displayCalc}
                 payoutAmount={payoutAmount}
                 isApproved={isApproved}
                 difference={difference}
               />
+            ) : showEstimateComparison && !declined ? (
+              <ApprovedEstimate
+                gross={claimEstimateTotal}
+                paid={payoutAmount}
+              />
             ) : (
               <div className="soft-note">
                 <Info />
                 <p>
-                  Add your repair estimate and we'll explain every deduction
-                  here — depreciation, the ₹1,000 deductible, and the most your
-                  policy can pay.
+                  {declined
+                    ? "There's no payout to work out on this claim."
+                    : missing.length > 0
+                      ? "Once we have your documents, we'll show the payout and every deduction here."
+                      : "Add your repair estimate and we'll explain every deduction here — depreciation, the ₹1,000 deductible, and the most your policy can pay."}
                 </p>
               </div>
             )}
 
-            <p className="cashless-note">
-              <span className="cashless-dot" aria-hidden="true" />
-              {claim.payout?.customer_pays_garage
-                ? `You'll pay ${claim.garage?.name || "the garage"} first, then we'll reimburse the approved amount. Keep the invoice.`
-                : `Cashless at ${claim.garage?.name || "your network garage"} — we settle the approved repair bill with them.`}
-            </p>
+            {showRepairNote && (
+              <p className="cashless-note">
+                <span className="cashless-dot" aria-hidden="true" />
+                {claim.payout?.customer_pays_garage
+                  ? `You'll pay ${claim.garage?.name || "the garage"} first, then we'll reimburse the approved amount. Keep the invoice.`
+                  : `Cashless at ${claim.garage?.name || "your network garage"} — we settle the approved repair bill with them.`}
+              </p>
+            )}
           </section>
 
           {decisionEntry && (
@@ -456,6 +503,33 @@ export default function ClaimTracking({ claimId }) {
                 Compare what you'd receive now with what you'd keep by not
                 claiming.
               </p>
+
+              <div className="ncb-viz" aria-hidden="true">
+                <div className="ncb-viz-row">
+                  <div className="ncb-viz-line">
+                    <span>Paid to you if you claim</span>
+                    <strong>{inr(payoutAmount)}</strong>
+                  </div>
+                  <span className="ncb-viz-track">
+                    <span
+                      className="ncb-viz-fill payout"
+                      style={{ width: `${Math.round((payoutAmount / ncbScale) * 100)}%` }}
+                    />
+                  </span>
+                </div>
+                <div className="ncb-viz-row lost">
+                  <div className="ncb-viz-line">
+                    <span>Bonus you'd give up at renewal</span>
+                    <strong>{inr(ncbAmount)}</strong>
+                  </div>
+                  <span className="ncb-viz-track">
+                    <span
+                      className="ncb-viz-fill lost"
+                      style={{ width: `${Math.round((ncbAmount / ncbScale) * 100)}%` }}
+                    />
+                  </span>
+                </div>
+              </div>
 
               <div className="ncb-compare">
                 <div className="ncb-option">
@@ -560,12 +634,14 @@ export default function ClaimTracking({ claimId }) {
               </div>
               <span
                 className={`doc-state-pill ${
-                  missing.length === 0 ? "is-complete" : ""
+                  missing.length === 0 || !canShareDocs ? "is-complete" : ""
                 }`}
               >
-                {missing.length === 0
-                  ? "All received"
-                  : `${missing.length} still needed`}
+                {!canShareDocs
+                  ? "Claim closed"
+                  : missing.length === 0
+                    ? "All received"
+                    : `${missing.length} still needed`}
               </span>
             </div>
 
@@ -579,20 +655,24 @@ export default function ClaimTracking({ claimId }) {
                     </span>
                     <span className="doc-status-name">{docLabel(doc, meta)}</span>
                     <span className="doc-status-note">
-                      {have ? "Received" : "Still needed"}
+                      {have
+                        ? "Received"
+                        : canShareDocs
+                          ? "Still needed"
+                          : "Not required"}
                     </span>
                   </li>
                 );
               })}
             </ul>
 
-            {missing.length > 0 && !docPanelOpen && (
+            {canShareDocs && missing.length > 0 && !docPanelOpen && (
               <button type="button" className="btn" onClick={openDocPanel}>
                 Share documents
               </button>
             )}
 
-            {docPanelOpen && (
+            {canShareDocs && docPanelOpen && (
               <div className="doc-panel">
                 <h3>Which of these can you share now?</h3>
                 <p className="hint">
@@ -768,15 +848,29 @@ export default function ClaimTracking({ claimId }) {
             </dl>
           </section>
 
-          {claim.next_steps?.length > 0 && (
+          {decisionEntry ? (
             <section className="side-section">
               <p className="eyebrow">What happens next</p>
               <ul className="side-steps">
-                {claim.next_steps.map((step) => (
-                  <li key={step}>{step}</li>
-                ))}
+                <li>
+                  {isWithdrawn(decisionEntry)
+                    ? "You chose to keep your no-claim bonus. A claims executive will confirm the claim is closed."
+                    : "You chose to continue with the claim. A claims executive will confirm the next step."}
+                </li>
+                <li>Nothing is paid until the claim is reviewed and closed.</li>
               </ul>
             </section>
+          ) : (
+            claim.next_steps?.length > 0 && (
+              <section className="side-section">
+                <p className="eyebrow">What happens next</p>
+                <ul className="side-steps">
+                  {claim.next_steps.map((step) => (
+                    <li key={step}>{step}</li>
+                  ))}
+                </ul>
+              </section>
+            )
           )}
 
           <section className="side-section side-help">
@@ -792,7 +886,37 @@ export default function ClaimTracking({ claimId }) {
   );
 }
 
-function NextAction({ claim, copy, missing, onOpenDocs, hasDecision }) {
+function ClaimProgress({ status }) {
+  const active = stageIndex(status);
+  const steps = [
+    ["Filed", "Your details are with us"],
+    ["Documents", "What we need from you"],
+    ["Review", "A person checks the claim"],
+    ["Outcome", "Repair or payout decision"],
+  ];
+
+  return (
+    <ol className="claim-progress" aria-label="Claim progress">
+      {steps.map(([label, note], index) => {
+        const state =
+          index < active ? "is-done" : index === active ? "is-active" : "";
+        return (
+          <li key={label} className={state}>
+            <span className="claim-progress-marker" aria-hidden="true">
+              {index < active ? "✓" : index + 1}
+            </span>
+            <span className="claim-progress-copy">
+              <strong>{label}</strong>
+              <span>{index === active ? "You are here" : note}</span>
+            </span>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+function NextAction({ claim, copy, missing, onOpenDocs, decisionEntry }) {
   const status = claim.status;
   let eyebrow = "Next action";
   let title = "Nothing needed from you right now.";
@@ -815,7 +939,12 @@ function NextAction({ claim, copy, missing, onOpenDocs, hasDecision }) {
     title = "We've got your documents.";
     body =
       "A claims executive will check them next. There's nothing you need to do right now.";
-  } else if (status === "CUSTOMER_CONFIRMATION_PENDING" && !hasDecision) {
+  } else if (status === "CUSTOMER_CONFIRMATION_PENDING" && decisionEntry) {
+    title = "Nothing needed from you right now.";
+    body = isWithdrawn(decisionEntry)
+      ? "You chose to keep your no-claim bonus. A claims executive will close the claim and confirm; nothing has been paid."
+      : "You chose to continue with the claim. We'll update you here when the claims executive confirms the next step.";
+  } else if (status === "CUSTOMER_CONFIRMATION_PENDING" && !decisionEntry) {
     title = "Your no-claim bonus choice is the next step.";
     body =
       "The claim will cost you more in lost discount than it pays out. Compare the two options and tell us what you'd like.";
@@ -860,27 +989,83 @@ function NextAction({ claim, copy, missing, onOpenDocs, hasDecision }) {
       <p className="eyebrow">{eyebrow}</p>
       <h2 id="next-action-heading">{title}</h2>
       <p className="next-action-body">{body}</p>
-      {missing.length > 0 && (
-        <ul className="next-action-docs">
-          {missing.map((doc, index) => (
-            <li key={doc}>
-              <span className="doc-bullet" aria-hidden="true" />
-              {claim.documents.missing_labels?.[index] || titleCase(doc)}
-            </li>
-          ))}
-        </ul>
-      )}
+      {(status === "DOCS_PENDING" || status === "AUTO_CLOSED") &&
+        missing.length > 0 && (
+          <ul className="next-action-docs">
+            {missing.map((doc, index) => (
+              <li key={doc}>
+                <span className="doc-bullet" aria-hidden="true" />
+                {claim.documents.missing_labels?.[index] || titleCase(doc)}
+              </li>
+            ))}
+          </ul>
+        )}
       {action && <div className="next-action-cta">{action}</div>}
     </section>
+  );
+}
+
+function PayoutBar({ gross, paid }) {
+  const base = Math.max(gross, 1);
+  const paidClamped = Math.max(0, Math.min(paid, base));
+  const paidPct = Math.round((paidClamped / base) * 100);
+  return (
+    <>
+      <div className="payout-bar" aria-hidden="true">
+        <span className="payout-bar-paid" style={{ width: `${paidPct}%` }} />
+      </div>
+      <div className="payout-bar-legend">
+        <span>
+          <i className="swatch-paid" aria-hidden="true" />
+          Paid to you {inr(paidClamped)}
+        </span>
+        <span>
+          <i className="swatch-deducted" aria-hidden="true" />
+          Deductions {inr(Math.max(0, base - paidClamped))}
+        </span>
+      </div>
+    </>
+  );
+}
+
+function ApprovedEstimate({ gross, paid }) {
+  const adjustment = gross - paid;
+  return (
+    <div className="breakdown">
+      <p className="breakdown-title">How this is worked out</p>
+      <PayoutBar gross={gross} paid={paid} />
+      <div className="breakdown-row">
+        <span>Garage repair estimate</span>
+        <span>{inr(gross)}</span>
+      </div>
+      {adjustment > 0 && (
+        <div className="breakdown-row">
+          <span>Adjusted by the claims team</span>
+          <span>−{inr(adjustment)}</span>
+        </div>
+      )}
+      <div className="breakdown-row breakdown-total">
+        <span>Approved amount</span>
+        <span>{inr(paid)}</span>
+      </div>
+      <p className="hint">
+        The claims team reviewed the garage estimate and set the approved
+        amount. Ask us if you'd like the item-by-item working.
+      </p>
+    </div>
   );
 }
 
 function PayoutBreakdown({ calc, payoutAmount, isApproved, difference }) {
   const hasAdjustment =
     difference != null && payoutAmount != null && Math.abs(difference) > 1;
+  const gross = Math.max(calc.gross, 1);
+  const paid = Math.max(0, Math.min(payoutAmount ?? calc.total, gross));
+
   return (
     <div className="breakdown">
       <p className="breakdown-title">How this is worked out</p>
+      <PayoutBar gross={gross} paid={paid} />
       <div className="breakdown-row">
         <span>{calc.lines.length === 0 ? "Insured value (IDV)" : "Repair estimate"}</span>
         <span>{inr(calc.gross)}</span>

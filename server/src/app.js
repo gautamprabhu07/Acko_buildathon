@@ -101,6 +101,8 @@ function customerClaimView(bundle) {
     reported_at: claim.reported_at,
     status: claim.status,
     status_updated_at: claim.status_updated_at,
+    // Engine verdicts, so the client never re-derives payout or NCB eligibility.
+    flags: claim.flags ?? [],
     description: claim.description,
     garage: {
       garage_id: claim.garage_id,
@@ -324,6 +326,7 @@ app.get("/api/ops/claims", async (req, res) => {
       triage_rule: c.triage_rule,
       triage_reason: c.triage_reason,
       reminders_sent: c.reminders_sent,
+      last_reminder_at: c.last_reminder_at, // needed by ops UI for the B5 72h reminder clock
       created_at: c.created_at,
     })),
   });
